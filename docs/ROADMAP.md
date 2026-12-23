@@ -24,7 +24,9 @@ every game of its kind starts and answers input.
   - [x] The blitter: its slots for each set of channels, lines, its interrupt and busy flag. Left: a few rows of copies
     that use C and write D, and what a line of a width other than two words draws
   - [x] The 68000's trace exception. Left: a status bit, and here and there the address, that an address error saves
-  - [ ] Bitplane and sprite fetches, display windows, sound
+  - [x] Bitplane and sprite fetches, and the display window. Left: a sprite's registers written within a few clocks of
+    its own fetch, one collision test, and window edges no beam position meets
+  - [ ] Sound
 - [ ] Speed: only what changes worked out for each colour clock
 - [x] Writing to disks, what's written kept beside the saves
 - [ ] Four drives (one works: stepping, motor, index, ready and disk-change lines)

@@ -548,7 +548,7 @@ static void dot(struct AmiChips* c, uint32_t x, uint32_t* out) {
 			}
 			shown = !planes || front < (c->con2 >> 3 & 7u);
 		}
-		if (sprites && shown && c->windowOn) {
+		if (sprites && shown && c->windowOn && c->planesSeen) {
 			color = c->color[spriteColor & 31];
 		}
 		if (out) {
@@ -571,7 +571,7 @@ static void denise(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
 	if (c->planesTrip && !--c->planesTrip) {
 		memcpy(c->planesHeld, c->planesOnWay, sizeof(c->planesHeld));
-		c->planesNew = 3;
+		c->planesNew = 3, c->planesSeen = 1;
 	}
 	bool const wrapped = c->h < WRAP_CLOCK;
 	uint32_t const h = wrapped ? c->h + AMI_LINE_CLOCKS : c->h;
@@ -581,6 +581,7 @@ static void denise(struct Ami* a) {
 		line = c->v || !wrapped ? pictureLine(a, wrapped ? c->v - 1u : c->v) : NULL;
 	}
 	if (c->h == WRAP_CLOCK) {
+		c->planesSeen = 0;
 		c->held = c->color[0];   // (the window stays as it is: with its stop never reached, it's open on the next line)
 		for (int i = 0; i < 8; i++) {
 			c->sprite[i].left = 0;
@@ -599,7 +600,7 @@ static void denise(struct Ami* a) {
 // Writing the first plane's word has Denise take all of them at once, so what's fetched next can't change them
 static void planesFetched(struct AmiChips* c) {
 	memcpy(c->planesHeld, c->planes, sizeof(c->planesHeld));
-	c->planesNew = 3;
+	c->planesNew = 3, c->planesSeen = 1;
 }
 
 // fetchLast: this group of eight clocks is the last, or the stop has come and the next one will be
@@ -651,10 +652,31 @@ static bool planeSlot(struct Ami* a, uint16_t h) {
 	return true;
 }
 
-static void spriteWrite(struct AmiSprite* s, unsigned reg, uint16_t data) {
+// The line as the DMA sees it, SLOTS_AHEAD
+static uint32_t lineAhead(const struct AmiChips* c) {
+	uint32_t const v = c->v + (c->h + SLOTS_AHEAD >= AMI_LINE_CLOCKS);
+	return v >= c->fieldLines + 256u ? 0 : v;
+}
+
+static uint32_t spriteStop(const struct AmiSprite* s) {
+	return (uint32_t) (s->ctl >> 8 | (s->ctl & 2) << 7);
+}
+
+// A sprite's lines, like the display window's, are compared as a line starts and when they're written
+static void spriteLines(struct AmiChips* c, struct AmiSprite* s) {
+	uint32_t const v = lineAhead(c);
+	if (v == (uint32_t) (s->pos >> 8 | (s->ctl & 4) << 6)) {
+		s->on = 1;
+	}
+	if (v == spriteStop(s)) {
+		s->on = 0;
+	}
+}
+
+static void spriteWrite(struct AmiChips* c, struct AmiSprite* s, unsigned reg, uint16_t data) {
 	switch (reg) {
-	case 0: s->pos = data; break;
-	case 1: s->ctl = data; s->armed = 0; break;
+	case 0: s->pos = data; spriteLines(c, s); break;
+	case 1: s->ctl = data; s->armed = 0; spriteLines(c, s); break;
 	case 2: s->dataA = data; s->armed = 1; break;
 	default: s->dataB = data;
 	}
@@ -665,21 +687,17 @@ static bool spriteSlot(struct Ami* a, uint16_t h) {
 	unsigned const at = (h - 0x15u) >> 1, second = at & 1;
 	struct AmiSprite* const s = &c->sprite[at >> 1];
 	uint16_t const first = a->ntsc ? 20 : 25;
-	if (c->v < first) {
+	if (c->v <= first) {
 		s->on = 0;
-		return false;
 	}
-	uint16_t const start = (uint16_t) (s->pos >> 8 | (s->ctl & 4) << 6), stop = (uint16_t) (s->ctl >> 8 | (s->ctl & 2) << 7);
-	// on: 1 while its picture is fetched, 2 on the line its position is
-	if (!second) {
-		s->on = c->v == first || c->v == stop ? 2 : c->v == start ? 1 : s->on == 2 ? 0 : s->on;
-	}
-	if (!s->on || !dma(c, DMA_SPRITE)) {
+	// Its position is fetched on the first line and on the one it stops at, as long as that's so when its slot comes
+	bool const position = c->v == first || (c->v > first && c->v == spriteStop(s));
+	if ((!position && !s->on) || !dma(c, DMA_SPRITE)) {
 		return false;
 	}
 	uint16_t const data = fetch(a, s->pointer);
 	s->pointer += 2;
-	spriteWrite(s, s->on == 2 ? second : second ? 3 : 2, data);
+	spriteWrite(c, s, position ? second : second ? 3 : 2, data);
 	return true;
 }
 
@@ -1000,8 +1018,7 @@ static void lineStart(struct Ami* a) {
 // The display window's lines are compared all the time, so they matter as a line starts and when they're written. Like
 // the rest of the DMA, this sees the beam two clocks sooner
 static void windowLines(struct AmiChips* c) {
-	uint32_t v = c->v + (c->h + SLOTS_AHEAD >= AMI_LINE_CLOCKS);
-	v = v >= c->fieldLines + 256u ? 0 : v;
+	uint32_t const v = lineAhead(c);
 	if (v == (uint32_t) (c->windowStart >> 8)) {
 		c->windowOpen = 1;
 	}
@@ -1021,6 +1038,9 @@ static bool clockRun(struct Ami* a, bool cpu) {
 	uint16_t const h = (uint16_t) ((c->h + SLOTS_AHEAD) % AMI_LINE_CLOCKS);
 	if (!h) {
 		windowLines(c);
+		for (int i = 0; i < 8; i++) {
+			spriteLines(c, &c->sprite[i]);
+		}
 	}
 	if (h & 1 && h < 0x35) {
 		if (h <= 5) {
@@ -1165,7 +1185,7 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 		return;
 	}
 	if (reg >= 0x140) {
-		spriteWrite(&c->sprite[(reg - 0x140) >> 3], reg >> 1 & 3, data);
+		spriteWrite(c, &c->sprite[(reg - 0x140) >> 3], reg >> 1 & 3, data);
 		return;
 	}
 	if (reg >= 0x120) {
