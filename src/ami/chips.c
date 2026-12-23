@@ -1540,11 +1540,26 @@ void chipsWrite(struct Ami* a, uint32_t reg, uint16_t data) { writeRegister(a, r
 
 // --- The CIAs' registers and pins
 
+// The board joins the second CIA's serial pins to its own port A: SP to PA0 (the printer's BUSY), CNT to PA1 (POUT)
+static void serialPins(struct Ami* a) {
+	struct Cia* const c = &a->m.cia[1];
+	bool const output = c->cra & 0x40;
+	bool const cnt = (!(c->ddra & 2) || c->pra & 2) && (!output || c->cntOut);
+	bool const sp = (!(c->ddra & 1) || c->pra & 1) && (!output || c->spOut);
+	c->inA = (uint8_t) (0xFC | cnt << 1 | sp);
+	ciaSp(c, sp);
+	if (cnt != c->cnt) {
+		ciaCnt(c, cnt);
+	}
+}
+
 uint8_t ciasRead(struct Ami* a, int which, unsigned reg) {
 	ciasRun(a);
 	struct Cia* const c = &a->m.cia[which];
 	if (!which) {
 		c->inA = (uint8_t) ((0xC3 | driveLines(a)) & ~((a->input.lines[0] & AMI_FIRE ? 0x40 : 0) | (a->input.lines[1] & AMI_FIRE ? 0x80 : 0)));
+	} else {
+		serialPins(a);
 	}
 	uint8_t const v = ciaRead(c, reg);
 	ciasNext(a);
@@ -1562,6 +1577,8 @@ void ciasWrite(struct Ami* a, int which, unsigned reg, uint8_t data) {
 	}
 	if (!which) {
 		keyboardLine(a);
+	} else {
+		serialPins(a);
 	}
 	ciasNext(a);
 	levels(a, a->m.chips.clock);
