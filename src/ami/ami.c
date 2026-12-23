@@ -65,9 +65,9 @@ static void waitChips(struct Ami* a) {
 
 // One to a CIA goes by E, ten of the 68000's clocks, and ends as it falls
 static void waitE(struct Ami* a) {
-	uint64_t const end = (a->m.clock + 6 + 9) / 10 * 10;
+	uint64_t const end = (a->m.clock + 8 + 9) / 10 * 10;
 	chipsRun(a, end / 2);
-	a->m.clock = end - 4;
+	a->m.clock = end - 2;
 }
 
 static uint8_t* ramAt(struct Ami* a, uint32_t address) {
