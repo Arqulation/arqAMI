@@ -52,6 +52,9 @@ void amiCpuRun(void) {
 	setjmp(faultJump);
 	while (machine->m.clock < machine->m.frameEnd) {
 		chipsRun(machine, machine->m.clock / 2);
+		if (machine->m.irq != machine->m.irqNext && machine->m.chips.clock >= machine->m.irqAt) {
+			machine->m.irq = machine->m.irqNext;
+		}
 		// (Paula's interrupts, autovectored; level 7, whose edge rule this leaves out, is never asked for)
 		if (machine->m.irq > cpu.r.i && !cpu.r.halt) {
 			m68kInterrupt(Vector_Level1 + machine->m.irq - 1, machine->m.irq);

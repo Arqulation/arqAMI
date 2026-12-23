@@ -12,8 +12,9 @@
 enum { DMA_SOUND = 15, DMA_DISK = 16, DMA_SPRITE = 32, DMA_BLIT = 64, DMA_COPPER = 128, DMA_PLANES = 256, DMA_ALL = 512, DMA_NASTY = 1024 };
 enum { INT_TBE = 1, INT_DISK = 2, INT_SOFT = 4, INT_PORTS = 8, INT_COPPER = 16, INT_VBLANK = 32, INT_BLIT = 64, INT_SOUND = 128, INT_RBF = 0x800,
 	INT_SYNC = 0x1000, INT_EXTER = 0x2000, INT_MASTER = 0x4000 };
-enum { COP_OFF, COP_FIRST, COP_SECOND, COP_WAIT, COP_WAKE, COP_COMPARE };
+enum { COP_OFF, COP_FIRST, COP_SECOND, COP_IDLE, COP_WAIT, COP_SKIP };
 enum { NO_DRIVE = 4, SPIN_UP = 1700000 };   // (the motor's half a second)
+enum { INT_DELAY = 2 };   // the colour clocks from Paula to the 68000
 enum { FIRST_CLOCK = 0x33, WRAP_CLOCK = 12 };   // the picture's first colour clock, and where a line's last ones end
 
 static bool dma(const struct AmiChips* c, unsigned which) { return (c->dmacon & (DMA_ALL | which)) == (DMA_ALL | which); }
@@ -35,8 +36,12 @@ static void levels(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
 	c->intreq |= (uint16_t) ((a->m.cia[0].irq ? INT_PORTS : 0) | (a->m.cia[1].irq ? INT_EXTER : 0));
 	uint16_t const on = c->intena & INT_MASTER ? c->intreq & c->intena & 0x3FFF : 0;
-	a->m.irq = on & INT_EXTER ? 6 : on & (INT_RBF | INT_SYNC) ? 5 : on & 15 * INT_SOUND ? 4 : on & (INT_COPPER | INT_VBLANK | INT_BLIT) ? 3 :
+	uint8_t const level = on & INT_EXTER ? 6 : on & (INT_RBF | INT_SYNC) ? 5 : on & 15 * INT_SOUND ? 4 : on & (INT_COPPER | INT_VBLANK | INT_BLIT) ? 3 :
 		on & INT_PORTS ? 2 : on ? 1 : 0;
+	if (level != a->m.irqNext) {
+		a->m.irqNext = level;
+		a->m.irqAt = c->clock + INT_DELAY;
+	}
 }
 
 static void raise(struct Ami* a, uint16_t which) {
@@ -647,10 +652,24 @@ static bool spriteSlot(struct Ami* a) {
 
 // --- The copper
 
+// The beam as the registers and the copper have it: three clocks ahead of the slot, its line a further two behind
+static uint32_t beamAt(const struct AmiChips* c, unsigned slot) {
+	unsigned at = slot + 3, v = c->v;
+	if (at >= AMI_LINE_CLOCKS) {
+		at -= AMI_LINE_CLOCKS;
+		v = at < 2 ? v : v + 1 >= c->fieldLines + 256u ? 0 : v + 1;
+	}
+	return v << 8 | at;
+}
+
+static uint16_t beam(const struct AmiChips* c, unsigned slot) { return (uint16_t) beamAt(c, slot); }
+
+// And as the 68000 reads it, whose slot has gone by
+static uint32_t beamRead(const struct AmiChips* c) { return c->h ? beamAt(c, c->h - 1u) : (uint32_t) c->v << 8 | 2; }
+
 static bool copperReached(const struct AmiChips* c) {
 	uint16_t const mask = c->copWord[1] | 0x8000;
-	uint16_t const beam = (uint16_t) ((c->v & 0xFF) << 8 | (c->h & 0xFE));
-	return (beam & mask & 0xFFFE) >= (c->copWord[0] & mask & 0xFFFE) && (c->copWord[1] & 0x8000 || !c->blit.busy);
+	return (beam(c, c->h) & mask & 0xFFFE) >= (c->copWord[0] & mask & 0xFFFE) && (c->copWord[1] & 0x8000 || !c->blit.busy);
 }
 
 static void copperJump(struct AmiChips* c, int which) {
@@ -661,21 +680,19 @@ static void copperJump(struct AmiChips* c, int which) {
 
 static bool copperSlot(struct Ami* a, bool taken) {
 	struct AmiChips* const c = &a->m.chips;
-	if (!dma(c, DMA_COPPER)) {
+	// Every step of it needs the slot free, whether or not it uses the bus
+	if (!dma(c, DMA_COPPER) || taken || c->h == 0xE0) {
 		return false;
 	}
 	switch (c->copState) {
 	case COP_FIRST:
 	case COP_SECOND:
-		if (taken || c->h == 0xE0) {
-			return false;
-		}
 		c->copWord[c->copState - COP_FIRST] = fetch(a, c->copPointer);
 		c->copPointer += 2;
 		if (c->copState == COP_FIRST) {
 			c->copState = COP_SECOND;
 		} else if (c->copWord[0] & 1) {
-			c->copState = c->copWord[1] & 1 ? COP_COMPARE : COP_WAIT;
+			c->copState = COP_IDLE;
 			c->copSkip = 0;
 		} else {
 			uint16_t const reg = c->copWord[0] & 0x1FE;
@@ -692,13 +709,13 @@ static bool copperSlot(struct Ami* a, bool taken) {
 			}
 		}
 		return true;
+	case COP_IDLE:
+		c->copState = c->copWord[1] & 1 ? COP_SKIP : COP_WAIT;
+		break;
 	case COP_WAIT:
-		c->copState = copperReached(c) ? COP_WAKE : COP_WAIT;
+		c->copState = copperReached(c) ? COP_FIRST : COP_WAIT;
 		break;
-	case COP_WAKE:
-		c->copState = COP_FIRST;
-		break;
-	case COP_COMPARE:
+	case COP_SKIP:
 		c->copSkip = copperReached(c);
 		c->copState = COP_FIRST;
 		break;
@@ -1037,8 +1054,8 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	struct AmiChips* const c = &a->m.chips;
 	switch (reg) {
 	case 0x002: return (uint16_t) ((c->dmacon & 0x7FF) | c->blit.busy << 14 | c->blit.zero << 13);
-	case 0x004: return (uint16_t) (c->longField << 15 | (a->ntsc ? 0x1000 : 0) | c->v >> 8);
-	case 0x006: return (uint16_t) ((c->v & 0xFF) << 8 | c->h);
+	case 0x004: return (uint16_t) (c->longField << 15 | (a->ntsc ? 0x1000 : 0) | beamRead(c) >> 16);
+	case 0x006: return (uint16_t) beamRead(c);
 	case 0x00A: return portCount(a, 0);
 	case 0x00C: return portCount(a, 1);
 	case 0x00E: {
@@ -1120,7 +1137,11 @@ void chipsWrite(struct Ami* a, uint32_t reg, uint16_t data) {
 	switch (reg) {
 	case 0x020: case 0x022: setHalf(&c->diskPointer, reg, data); break;
 	case 0x024: diskLength(a, data); break;
-	case 0x02A: c->longField = data >> 15; c->v = (uint16_t) ((c->v & 0xFF) | (data & 1) << 8); break;
+	case 0x02A:
+		c->longField = data >> 15;
+		c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);   // this field's too
+		c->v = (uint16_t) ((c->v & 0xFF) | (data & 1) << 8);
+		break;
 	case 0x02E: c->copDanger = data >> 1 & 1; break;
 	case 0x030: c->serdat = data; c->serialLeft = 10u * ((c->serper & 0x7FFFu) + 1); break;
 	case 0x032: c->serper = data; break;

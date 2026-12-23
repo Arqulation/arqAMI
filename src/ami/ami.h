@@ -59,7 +59,8 @@ struct Ami {
 	struct AmiState {
 		uint64_t clock;          // the 68000's clocks since power, two to a colour clock
 		uint64_t frameEnd;
-		uint8_t irq;             // the level Paula asks the 68000 for, 0 for none
+		uint8_t irq, irqNext;    // the level Paula asks the 68000 for, 0 for none, and the one on its way there
+		uint64_t irqAt;          // the colour clock it arrives
 		uint16_t bus;            // what was last on the bus
 		struct AmiChips chips;
 		struct Cia cia[2];
