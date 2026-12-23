@@ -51,11 +51,12 @@ void amiCpuRun(void) {
 	// An address error longjmps back here, its exception due before the next instruction.
 	setjmp(faultJump);
 	while (machine->m.clock < machine->m.frameEnd) {
+		chipsRun(machine, machine->m.clock / 2);
 		// (Paula's interrupts, autovectored; level 7, whose edge rule this leaves out, is never asked for)
 		if (machine->m.irq > cpu.r.i && !cpu.r.halt) {
 			m68kInterrupt(Vector_Level1 + machine->m.irq - 1, machine->m.irq);
 		} else if (cpu.r.stop || cpu.r.halt) {
-			machine->m.clock = machine->m.frameEnd;
+			machine->m.clock += 2;
 		} else {
 			m68kInstruction();
 		}

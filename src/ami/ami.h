@@ -6,6 +6,8 @@
 
 // The Amiga: one machine, with the model as a setting.
 
+#include "chips.h"
+#include "cia.h"
 #include "disk.h"
 
 #include <stdbool.h>
@@ -38,16 +40,16 @@ struct Ami {
 	uint8_t rom[AMI_ROM_SIZE];   // Kickstart, a 256 KB one twice over
 	uint32_t romCrc;             // of the file, or of half of it when it's the same twice
 	struct ArqDisk* disks[AMI_DRIVES];
+	int drives;                  // how many are plugged in
 
 	// What a save state holds. Nothing in it points outside.
 	struct AmiState {
 		uint64_t clock;          // the 68000's clocks since power, two to a colour clock
 		uint64_t frameEnd;
-		uint32_t beamLine;       // drawn up to this line
-		uint16_t color0;
-		uint8_t ciaPort, ciaDirection;   // CIA A's port A: bit 0 puts the ROM over the bottom of memory
 		uint8_t irq;             // the level Paula asks the 68000 for, 0 for none
 		uint16_t bus;            // what was last on the bus
+		struct AmiChips chips;
+		struct Cia cia[2];
 	} m;
 	uint8_t chip[AMI_CHIP_MOST], slow[AMI_SLOW_MOST];
 

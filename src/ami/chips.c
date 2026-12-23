@@ -1,0 +1,1173 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+// Agnus, Denise and Paula, a colour clock at a time, from the Amiga Hardware Reference Manual (3rd edition): each
+// clock has one slot on the chip bus, which goes to the first of refresh, disk, sound, bitplanes, sprites, the
+// copper, the blitter and the 68000 that wants it.
+#include "ami.h"
+
+#include <string.h>
+
+enum { DMA_SOUND = 15, DMA_DISK = 16, DMA_SPRITE = 32, DMA_BLIT = 64, DMA_COPPER = 128, DMA_PLANES = 256, DMA_ALL = 512, DMA_NASTY = 1024 };
+enum { INT_TBE = 1, INT_DISK = 2, INT_SOFT = 4, INT_PORTS = 8, INT_COPPER = 16, INT_VBLANK = 32, INT_BLIT = 64, INT_SOUND = 128, INT_RBF = 0x800,
+	INT_SYNC = 0x1000, INT_EXTER = 0x2000, INT_MASTER = 0x4000 };
+enum { COP_OFF, COP_FIRST, COP_SECOND, COP_WAIT, COP_WAKE, COP_COMPARE };
+enum { NO_DRIVE = 4, SPIN_UP = 1700000 };   // (the motor's half a second)
+enum { FIRST_CLOCK = 0x33, WRAP_CLOCK = 12 };   // the picture's first colour clock, and where a line's last ones end
+
+static bool dma(const struct AmiChips* c, unsigned which) { return (c->dmacon & (DMA_ALL | which)) == (DMA_ALL | which); }
+
+static uint32_t chipMask(const struct Ami* a) { return amiModels[a->model].chipSize - 2; }
+static uint16_t fetch(struct Ami* a, uint32_t at) {
+	const uint8_t* const p = a->chip + (at & chipMask(a));
+	return (uint16_t) (p[0] << 8 | p[1]);
+}
+static void store(struct Ami* a, uint32_t at, uint16_t data) {
+	uint8_t* const p = a->chip + (at & chipMask(a));
+	p[0] = (uint8_t) (data >> 8);
+	p[1] = (uint8_t) data;
+}
+
+// --- Interrupts
+
+static void levels(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	c->intreq |= (uint16_t) ((a->m.cia[0].irq ? INT_PORTS : 0) | (a->m.cia[1].irq ? INT_EXTER : 0));
+	uint16_t const on = c->intena & INT_MASTER ? c->intreq & c->intena & 0x3FFF : 0;
+	a->m.irq = on & INT_EXTER ? 6 : on & (INT_RBF | INT_SYNC) ? 5 : on & 15 * INT_SOUND ? 4 : on & (INT_COPPER | INT_VBLANK | INT_BLIT) ? 3 :
+		on & INT_PORTS ? 2 : on ? 1 : 0;
+}
+
+static void raise(struct Ami* a, uint16_t which) {
+	a->m.chips.intreq |= which;
+	levels(a);
+}
+
+// --- The CIAs: E is a tenth of the 68000's clock, five colour clocks
+
+static void ciasNext(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	uint32_t const x = ciaNext(&a->m.cia[0]), y = ciaNext(&a->m.cia[1]);
+	c->ciaCheck = (c->ciaAt + (x < y ? x : y)) * 5;
+}
+
+void ciasRun(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	uint64_t const now = c->clock / 5;
+	if (now > c->ciaAt) {
+		uint32_t const n = (uint32_t) (now - c->ciaAt);
+		ciaRun(&a->m.cia[0], n);
+		ciaRun(&a->m.cia[1], n);
+		c->ciaAt = now;
+	}
+	ciasNext(a);
+	levels(a);
+}
+
+// --- The disk drives
+
+static uint8_t driveLines(const struct Ami* a) {
+	const struct AmiChips* const c = &a->m.chips;
+	uint8_t const port = ciaPortB(&a->m.cia[1]);
+	uint8_t lines = 0x3C;
+	for (int i = 0; i < a->drives; i++) {
+		const struct AmiDrive* const d = &c->drive[i];
+		if (port >> (3 + i) & 1) {
+			continue;
+		}
+		lines &= d->motor && d->speed >= SPIN_UP && a->disks[i] ? (uint8_t) ~0x20 : 0xFF;
+		lines &= d->cylinder ? 0xFF : (uint8_t) ~0x10;
+		lines &= (uint8_t) ~0x08;                       // (writing isn't done yet, so every disk is protected)
+		lines &= d->changed || !a->disks[i] ? (uint8_t) ~0x04 : 0xFF;
+	}
+	return lines;
+}
+
+// Which track is under the head now
+static void diskSeek(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	uint8_t const port = ciaPortB(&a->m.cia[1]);
+	c->selected = NO_DRIVE;
+	for (int i = a->drives - 1; i >= 0; i--) {
+		if (!(port >> (3 + i) & 1) && c->drive[i].motor && a->disks[i]) {
+			c->selected = (uint8_t) i;
+		}
+	}
+	if (c->selected < NO_DRIVE) {
+		const struct ArqDiskTrack* const t = arqDiskTrack(a->disks[c->selected], c->drive[c->selected].cylinder, !(port & 4));
+		uint32_t const random = c->diskAt.random | 1;
+		arqDiskSeek(t, &c->diskAt, c->turn);
+		c->diskAt.random = random;
+		// (The one that's passing has been read)
+		arqDiskNext(t, &c->diskAt, &c->diskEnds);
+	}
+}
+
+static void drivePort(struct Ami* a, uint8_t was, uint8_t now) {
+	struct AmiChips* const c = &a->m.chips;
+	for (int i = 0; i < a->drives; i++) {
+		struct AmiDrive* const d = &c->drive[i];
+		uint8_t const bit = (uint8_t) (8 << i);
+		if (was & bit && !(now & bit)) {
+			bool const motor = !(now & 0x80);
+			d->speed = motor && d->motor ? d->speed : 0;
+			d->motor = motor;
+		}
+		if (!(now & bit) && !(was & 1) && now & 1) {
+			if (now & 2) {
+				d->cylinder -= d->cylinder != 0;
+			} else {
+				d->cylinder += d->cylinder < 83;
+			}
+			d->changed = !a->disks[i];
+		}
+	}
+	diskSeek(a);
+}
+
+void chipsDiskChanged(struct Ami* a, int drive) {
+	a->m.chips.drive[drive].changed = 1;
+	diskSeek(a);
+}
+
+// A cell has gone past the head
+static void diskCell(struct Ami* a, unsigned bit) {
+	struct AmiChips* const c = &a->m.chips;
+	c->diskShift = (uint16_t) (c->diskShift << 1 | bit);
+	c->diskBits++;
+	if (c->diskShift == c->diskSync) {
+		raise(a, INT_SYNC);
+		if (c->adkcon & 0x400) {
+			// The next word starts here
+			c->diskBits = 0;
+			if (c->diskWaiting) {
+				c->diskWaiting = 0;
+				return;
+			}
+			c->diskBits = 16;
+		}
+	}
+	if (!(c->diskBits & 7)) {
+		c->diskByte = (uint16_t) (0x8000 | (c->diskShift & 0xFF));
+	}
+	if (c->diskBits >= 16) {
+		c->diskBits = 0;
+		if (c->diskOn && !c->diskWaiting && !(c->diskLength & 0x4000)) {
+			c->diskCount -= c->diskCount > 3;
+			c->diskWords[c->diskCount++] = c->diskShift;
+		}
+	}
+}
+
+static void disksTurn(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	uint32_t const hz = (uint32_t) amiClockHz(a) / 2;
+	uint32_t const whole = 1000000000 / hz;
+	c->turn += whole;
+	c->turnRest += 1000000000 - whole * hz;
+	if (c->turnRest >= hz) {
+		c->turnRest -= hz;
+		c->turn++;
+	}
+	if (c->selected < NO_DRIVE) {
+		const struct ArqDiskTrack* t = NULL;
+		while (c->diskEnds <= c->turn) {
+			t = t ? t : arqDiskTrack(a->disks[c->selected], c->drive[c->selected].cylinder, !(ciaPortB(&a->m.cia[1]) & 4));
+			unsigned const bit = arqDiskNext(t, &c->diskAt, &c->diskEnds);
+			diskCell(a, bit);
+			if (c->diskEnds >= ARQ_DISK_TURN) {
+				break;
+			}
+		}
+	}
+	if (c->turn >= ARQ_DISK_TURN) {
+		c->turn -= ARQ_DISK_TURN;
+		if (c->selected < NO_DRIVE) {
+			diskSeek(a);
+			ciasRun(a);
+			ciaFlag(&a->m.cia[1]);
+			levels(a);
+		}
+	}
+}
+
+// The disk's slot: a word to memory
+static bool diskSlot(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	bool const writes = c->diskLength & 0x4000;
+	if (!c->diskOn || !dma(c, DMA_DISK) || (!writes && !c->diskCount)) {
+		return false;
+	}
+	if (!writes) {
+		store(a, c->diskPointer, c->diskWords[0]);
+		memmove(c->diskWords, c->diskWords + 1, 3 * sizeof(*c->diskWords));
+		c->diskCount--;
+	}
+	c->diskPointer += 2;
+	c->diskLength--;
+	if (!(c->diskLength & 0x3FFF)) {
+		c->diskOn = c->diskCount = 0;
+		raise(a, INT_DISK);
+	}
+	return true;
+}
+
+static void diskLength(struct AmiChips* c, uint16_t data) {
+	// It starts on the second write with the top bit set
+	if (data & 0x8000 && c->diskLength & 0x8000 && data & 0x3FFF) {
+		c->diskOn = 1;
+		c->diskCount = 0;
+		c->diskWaiting = c->adkcon & 0x400 && !(data & 0x4000);
+	} else if (!(data & 0x8000)) {
+		c->diskOn = 0;
+	}
+	c->diskLength = data;
+}
+
+// --- Sound: the manual's state machine (figure 5-8), a channel's state being whether it's silent, waiting for its
+// first words by DMA, or playing the high or the low byte of one
+
+enum { SOUND_OFF, SOUND_FIRST, SOUND_SECOND, SOUND_HIGH, SOUND_LOW };
+
+static uint32_t soundPeriod(const struct AmiSound* s) { return s->period ? s->period : 65536; }
+
+static void soundPlay(struct Ami* a, int n) {
+	struct AmiChips* const c = &a->m.chips;
+	struct AmiSound* const s = &c->sound[n];
+	s->playing = s->data;
+	s->wait = soundPeriod(s);
+	s->state = SOUND_HIGH;
+	bool const volume = c->adkcon >> n & 1, period = c->adkcon >> (4 + n) & 1;
+	if (volume || period) {
+		// Its words set the next channel's volume or period, by turns when both
+		s->out = 0;
+		if (n < 3) {
+			if (volume && !(period && s->second)) {
+				c->sound[n + 1].volume = s->playing & 0x40 ? 64 : s->playing & 0x3F;
+			} else {
+				c->sound[n + 1].period = s->playing;
+			}
+		}
+		s->second = volume && period && !s->second;
+		return;
+	}
+	s->out = (int8_t) (s->playing >> 8);
+}
+
+static void soundData(struct Ami* a, int n, uint16_t data) {
+	struct AmiChips* const c = &a->m.chips;
+	struct AmiSound* const s = &c->sound[n];
+	bool const on = dma(c, 1u << n);
+	s->data = data;
+	if (!on) {
+		if (s->state == SOUND_OFF && !(c->intreq >> 7 >> n & 1)) {
+			raise(a, (uint16_t) (INT_SOUND << n));
+			soundPlay(a, n);
+		}
+		return;
+	}
+	bool const first = s->state == SOUND_FIRST;
+	if (first || s->state == SOUND_SECOND || s->state >= SOUND_HIGH) {
+		if (s->left == 1) {
+			s->left = s->length;
+			s->pointer = s->start;
+			s->ended = !first;
+		} else {
+			s->left--;
+		}
+	}
+	if (first) {
+		raise(a, (uint16_t) (INT_SOUND << n));
+		s->state = SOUND_SECOND;
+		s->request = 1;
+	} else if (s->state == SOUND_SECOND) {
+		soundPlay(a, n);
+		s->request = 1;
+	}
+}
+
+static void soundTick(struct Ami* a, int n) {
+	struct AmiChips* const c = &a->m.chips;
+	struct AmiSound* const s = &c->sound[n];
+	bool const on = dma(c, 1u << n);
+	if (s->state < SOUND_HIGH) {
+		if (on && s->state == SOUND_OFF) {
+			s->left = s->length;
+			s->pointer = s->start;
+			s->state = SOUND_FIRST;
+			s->request = 1;
+		} else if (!on && s->state) {
+			s->state = SOUND_OFF;
+			s->request = 0;
+		}
+		return;
+	}
+	if (s->wait > 1) {
+		s->wait--;
+		return;
+	}
+	if (s->state == SOUND_HIGH) {
+		s->wait = soundPeriod(s);
+		s->state = SOUND_LOW;
+		s->out = c->adkcon >> n & 0x11 ? 0 : (int8_t) s->playing;
+	} else if (on || !(c->intreq >> 7 >> n & 1)) {
+		soundPlay(a, n);
+		if (!on || s->ended) {
+			raise(a, (uint16_t) (INT_SOUND << n));
+			s->ended = 0;
+		}
+		s->request = on;
+	} else {
+		s->state = SOUND_OFF;
+		s->out = 0;
+	}
+}
+
+static void soundRun(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	int32_t level[4];
+	for (int n = 0; n < 4; n++) {
+		soundTick(a, n);
+		level[n] = c->sound[n].out * c->sound[n].volume;
+	}
+	c->heard[0] += level[0] + level[3];
+	c->heard[1] += level[1] + level[2];
+	c->heardClocks++;
+	c->samplePhase += AMI_SOUND_HZ;
+	uint32_t const hz = (uint32_t) amiClockHz(a) / 2;
+	if (c->samplePhase >= hz) {
+		c->samplePhase -= hz;
+		if (a->soundFrames < AMI_SOUND_MOST) {
+			a->samples[2 * a->soundFrames] = (int16_t) (c->heard[0] * 3 / 2 / c->heardClocks);
+			a->samples[2 * a->soundFrames + 1] = (int16_t) (c->heard[1] * 3 / 2 / c->heardClocks);
+			a->soundFrames++;
+		}
+		c->heard[0] = c->heard[1] = c->heardClocks = 0;
+	}
+	// The serial port sends to nobody
+	if (c->serialLeft && !--c->serialLeft) {
+		raise(a, INT_TBE);
+	}
+}
+
+// --- Denise
+
+static uint32_t rgb(uint16_t c) {
+	return (uint32_t) ((c >> 8 & 15) * 0x11) << 16 | (uint32_t) ((c >> 4 & 15) * 0x11) << 8 | (uint32_t) ((c & 15) * 0x11);
+}
+
+static void collide(struct AmiChips* c, unsigned planes, unsigned sprites) {
+	uint16_t const con = c->clxcon;
+	unsigned const wrong = (planes ^ con) & con >> 6 & 0x3F;
+	bool const odd = !(wrong & 0x15), even = !(wrong & 0x2A);
+	unsigned pairs = 0;
+	for (int i = 0; i < 4; i++) {
+		pairs |= (sprites >> (2 * i) & 1 || (sprites >> (2 * i + 1) & 1 && con >> (12 + i) & 1)) ? 1u << i : 0;
+	}
+	c->clxdat |= (uint16_t) ((odd && even) | (odd ? pairs << 1 : 0) | (even ? pairs << 5 : 0));
+	for (int i = 0, bit = 9; i < 4; i++) {
+		for (int j = i + 1; j < 4; j++, bit++) {
+			c->clxdat |= (uint16_t) ((pairs >> i & pairs >> j & 1) << bit);
+		}
+	}
+}
+
+// One low-resolution dot: two of the picture's
+static void dot(struct AmiChips* c, uint32_t x, uint32_t* out) {
+	if (x == (c->windowStart & 0xFFu)) {
+		c->windowOn = 1;
+	}
+	if (x == (0x100u | (c->windowStop & 0xFFu))) {
+		c->windowOn = 0;
+	}
+	bool const high = c->con0 & 0x8000;
+	unsigned const at = (x - 1) & (high ? 7 : 15), late = high ? 7 : 15;
+	if (c->planesNew & 1 && at == (c->con1 & late)) {
+		c->shift[0] = c->planes[0], c->shift[2] = c->planes[2], c->shift[4] = c->planes[4];
+		c->planesNew &= 2;
+	}
+	if (c->planesNew & 2 && at == (c->con1 >> 4 & late)) {
+		c->shift[1] = c->planes[1], c->shift[3] = c->planes[3], c->shift[5] = c->planes[5];
+		c->planesNew &= 1;
+	}
+	// The sprites
+	unsigned sprites = 0, spriteColor = 0, front = 8;
+	for (int n = 7; n >= 0; n--) {
+		struct AmiSprite* const s = &c->sprite[n];
+		if (s->armed && x == (uint32_t) ((s->pos & 0xFF) << 1 | (s->ctl & 1))) {
+			s->shiftA = s->dataA, s->shiftB = s->dataB;
+			s->left = 16;
+		}
+		if (!s->left) {
+			continue;
+		}
+		unsigned const bits = (unsigned) (s->shiftA >> 15 | (s->shiftB >> 15) << 1);
+		s->shiftA = (uint16_t) (s->shiftA << 1), s->shiftB = (uint16_t) (s->shiftB << 1);
+		s->left--;
+		if (!bits) {
+			continue;
+		}
+		sprites |= 1u << n;
+		if (n & 1 && s->ctl & 0x80) {
+			spriteColor = 16 + (bits << 2);   // attached: the even one's two bits go below
+			front = (unsigned) n >> 1;
+		} else if (!(n & 1) && c->sprite[n + 1].ctl & 0x80) {
+			spriteColor = (front == (unsigned) n >> 1 && sprites >> (n + 1) & 1 ? spriteColor : 16) + bits;
+			front = (unsigned) n >> 1;
+		} else {
+			spriteColor = 16 + ((unsigned) n >> 1) * 4 + bits;
+			front = (unsigned) n >> 1;
+		}
+	}
+	unsigned const count = c->con0 >> 12 & 7;
+	unsigned seen = 0;
+	for (int half = 0; half < 2; half++) {
+		unsigned planes = 0;
+		if (high || !half) {
+			for (unsigned p = 0; p < 6; p++) {
+				planes |= (unsigned) (c->shift[p] >> 15) << p;
+				c->shift[p] = (uint16_t) (c->shift[p] << 1);
+			}
+			planes &= c->windowOn ? (1u << (count < 6 ? count : 6)) - 1 : 0;
+			seen |= planes;
+		} else {
+			planes = seen;
+		}
+		uint16_t color;
+		bool shown;   // whether the sprite is in front
+		if (c->con0 & 0x400) {
+			unsigned const one = (planes & 1) | (planes >> 1 & 2) | (planes >> 2 & 4), two = (planes >> 1 & 1) | (planes >> 2 & 2) | (planes >> 3 & 4);
+			bool const twoFirst = c->con2 & 0x40;
+			color = c->color[two && (twoFirst || !one) ? 8 + two : one];
+			shown = !(one && front >= (c->con2 & 7u)) && !(two && front >= (c->con2 >> 3 & 7u));
+		} else {
+			if (c->con0 & 0x800 && count >= 5) {
+				unsigned const v = planes & 15;
+				if (high || !half) {
+					switch (planes >> 4) {
+					case 0: c->held = c->color[v]; break;
+					case 1: c->held = (uint16_t) ((c->held & 0xFF0) | v); break;
+					case 2: c->held = (uint16_t) ((c->held & 0x0FF) | v << 8); break;
+					default: c->held = (uint16_t) ((c->held & 0xF0F) | v << 4);
+					}
+				}
+				color = c->held;
+			} else {
+				color = c->color[planes & 31];
+				color = planes & 32 ? color >> 1 & 0x777 : color;
+			}
+			shown = !planes || front < (c->con2 >> 3 & 7u);
+		}
+		if (sprites && shown && c->windowOn) {
+			color = c->color[spriteColor & 31];
+		}
+		if (out) {
+			out[half] = rgb(color);
+		}
+	}
+	if (c->windowOn) {
+		collide(c, seen, sprites);
+	}
+}
+
+// The line of the picture that the beam draws, NULL when it's out of it
+static uint32_t* pictureLine(struct Ami* a, uint32_t line) {
+	uint32_t const first = a->ntsc ? 21 : 25;
+	uint32_t const y = (line - first) * 2 + (a->m.chips.con0 & 4 && !a->m.chips.longField);
+	return line >= first && y < AMI_HEIGHT ? a->picture + y * AMI_WIDTH : NULL;
+}
+
+static void denise(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	bool const wrapped = c->h < WRAP_CLOCK;
+	uint32_t const h = wrapped ? c->h + AMI_LINE_CLOCKS : c->h;
+	uint32_t* line = NULL;
+	uint32_t const x = (h - FIRST_CLOCK) * 4;
+	if (h >= FIRST_CLOCK && x < AMI_WIDTH) {
+		line = c->v || !wrapped ? pictureLine(a, wrapped ? c->v - 1u : c->v) : NULL;
+	}
+	if (c->h == WRAP_CLOCK) {
+		c->held = c->color[0];
+		c->windowOn = 0;
+		for (int i = 0; i < 8; i++) {
+			c->sprite[i].left = 0;
+		}
+	}
+	dot(c, 2 * h + 1, line ? line + x : NULL);
+	dot(c, 2 * h + 2, line ? line + x + 2 : NULL);
+	if (line && !(c->con0 & 4)) {
+		memcpy(line + AMI_WIDTH + x, line + x, 4 * sizeof(*line));
+	}
+}
+
+// --- Bitplanes and sprites
+
+static void planesFetched(struct AmiChips* c) { c->planesNew = 3; }
+
+static bool planeSlot(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	if (c->h == 0 || c->h == 0xE0) {
+		c->fetching = c->fetchLast = 0;
+	}
+	if (!c->fetching) {
+		uint16_t const start = c->fetchStart < 0x18 ? 0x18 : c->fetchStart & 0xFC;
+		if (c->h != start || !c->windowOpen || !dma(c, DMA_PLANES)) {
+			return false;
+		}
+		c->fetching = 1;
+		c->fetchAt = c->fetchLast = 0;
+	}
+	uint16_t const stop = c->fetchStop > 0xD8 ? 0xD8 : c->fetchStop & 0xFC;
+	if (!c->fetchAt && c->h >= stop) {
+		c->fetchLast = 1;
+	}
+	static const uint8_t low[8] = { 0, 4, 6, 2, 0, 3, 5, 1 }, high[8] = { 4, 2, 3, 1, 4, 2, 3, 1 };
+	bool const hires = c->con0 & 0x8000;
+	unsigned const at = c->fetchAt, plane = (hires ? high : low)[at], count = c->con0 >> 12 & 7;
+	bool const last = c->fetchLast && (!hires || at >= 4);
+	c->fetchAt = (at + 1) & 7;
+	if (!c->fetchAt && c->fetchLast) {
+		c->fetching = 0;
+	}
+	// (Seven planes fetch four, and a high-resolution picture has no more)
+	if (!plane || plane > (count == 7 ? 4 : count) || !dma(c, DMA_PLANES)) {
+		return false;
+	}
+	uint32_t* const p = &c->planePointer[plane - 1];
+	c->planes[plane - 1] = fetch(a, *p);
+	*p += 2;
+	if (last) {
+		*p += (uint32_t) (int32_t) c->planeModulo[!(plane & 1)];
+	}
+	if (plane == 1) {
+		planesFetched(c);
+	}
+	return true;
+}
+
+static void spriteWrite(struct AmiSprite* s, unsigned reg, uint16_t data) {
+	switch (reg) {
+	case 0: s->pos = data; break;
+	case 1: s->ctl = data; s->armed = 0; break;
+	case 2: s->dataA = data; s->armed = 1; break;
+	default: s->dataB = data;
+	}
+}
+
+static bool spriteSlot(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	unsigned const at = (c->h - 0x15u) >> 1, second = at & 1;
+	struct AmiSprite* const s = &c->sprite[at >> 1];
+	uint16_t const first = a->ntsc ? 20 : 25;
+	if (c->v < first) {
+		s->on = 0;
+		return false;
+	}
+	uint16_t const start = (uint16_t) (s->pos >> 8 | (s->ctl & 4) << 6), stop = (uint16_t) (s->ctl >> 8 | (s->ctl & 2) << 7);
+	// on: 1 while its picture is fetched, 2 on the line its position is
+	if (!second) {
+		s->on = c->v == first || c->v == stop ? 2 : c->v == start ? 1 : s->on == 2 ? 0 : s->on;
+	}
+	if (!s->on || !dma(c, DMA_SPRITE)) {
+		return false;
+	}
+	uint16_t const data = fetch(a, s->pointer);
+	s->pointer += 2;
+	spriteWrite(s, s->on == 2 ? second : second ? 3 : 2, data);
+	return true;
+}
+
+// --- The copper
+
+static bool copperReached(const struct AmiChips* c) {
+	uint16_t const mask = c->copWord[1] | 0x8000;
+	uint16_t const beam = (uint16_t) ((c->v & 0xFF) << 8 | (c->h & 0xFE));
+	return (beam & mask & 0xFFFE) >= (c->copWord[0] & mask & 0xFFFE) && (c->copWord[1] & 0x8000 || !c->blit.busy);
+}
+
+static void copperJump(struct AmiChips* c, int which) {
+	c->copPointer = c->copStart[which];
+	c->copState = COP_FIRST;
+	c->copSkip = 0;
+}
+
+static bool copperSlot(struct Ami* a, bool taken) {
+	struct AmiChips* const c = &a->m.chips;
+	if (!dma(c, DMA_COPPER)) {
+		return false;
+	}
+	switch (c->copState) {
+	case COP_FIRST:
+	case COP_SECOND:
+		if (taken || c->h == 0xE0) {
+			return false;
+		}
+		c->copWord[c->copState - COP_FIRST] = fetch(a, c->copPointer);
+		c->copPointer += 2;
+		if (c->copState == COP_FIRST) {
+			c->copState = COP_SECOND;
+		} else if (c->copWord[0] & 1) {
+			c->copState = c->copWord[1] & 1 ? COP_COMPARE : COP_WAIT;
+			c->copSkip = 0;
+		} else {
+			uint16_t const reg = c->copWord[0] & 0x1FE;
+			bool const skip = c->copSkip;
+			c->copState = COP_FIRST;
+			c->copSkip = 0;
+			if (skip) {
+				break;
+			}
+			if (reg < (c->copDanger ? 0x40 : 0x80)) {
+				c->copState = COP_OFF;
+			} else {
+				chipsWrite(a, reg, c->copWord[1]);
+			}
+		}
+		return true;
+	case COP_WAIT:
+		c->copState = copperReached(c) ? COP_WAKE : COP_WAIT;
+		break;
+	case COP_WAKE:
+		c->copState = COP_FIRST;
+		break;
+	case COP_COMPARE:
+		c->copSkip = copperReached(c);
+		c->copState = COP_FIRST;
+		break;
+	}
+	return false;
+}
+
+// --- The blitter
+
+// The slots of a word, by the channels in use (table 6-2): D's is for the word before
+static const char* const sequences[16] = { "--", "-D", "C-", "C-D", "B--", "B-D", "BC-", "BC-D", "A-", "AD", "AC", "ACD", "AB-", "ABD", "ABC", "ABCD" };
+
+static uint16_t minterms(uint8_t which, uint16_t x, uint16_t y, uint16_t z) {
+	uint16_t r = 0;
+	for (int i = 0; i < 8; i++) {
+		if (which >> i & 1) {
+			r |= (uint16_t) ((i & 4 ? x : ~x) & (i & 2 ? y : ~y) & (i & 1 ? z : ~z));
+		}
+	}
+	return r;
+}
+
+static uint16_t barrel(uint16_t old, uint16_t now, unsigned shift, bool down) {
+	return down ? (uint16_t) (((uint32_t) now << 16 | old) >> (16 - shift)) : (uint16_t) (((uint32_t) old << 16 | now) >> shift);
+}
+
+static void loadB(struct AmiBlitter* b, uint16_t data) {
+	b->data[1] = data;
+	b->holdB = barrel(b->oldB, data, b->con1 >> 12, b->con1 & 2);
+	b->oldB = data;
+}
+
+static void blitStart(struct AmiChips* c, uint16_t size) {
+	struct AmiBlitter* const b = &c->blit;
+	b->width = size & 63 ? size & 63 : 64;
+	b->height = size >> 6 ? size >> 6 : 1024;
+	b->x = b->y = b->step = b->hasResult = b->ending = b->starved = 0;
+	b->oldA = b->oldB = 0;
+	b->busy = b->zero = 1;
+	b->wait = 2;
+	b->dot = 0;
+	b->fillCarry = b->con1 >> 2 & 1;
+}
+
+static uint16_t filled(struct AmiBlitter* b, uint16_t d) {
+	uint16_t r = 0;
+	for (int i = 0; i < 16; i++) {
+		unsigned const bit = d >> i & 1;
+		unsigned const out = b->con1 & 0x10 ? bit ^ b->fillCarry : bit | b->fillCarry;
+		b->fillCarry ^= bit;
+		r |= (uint16_t) (out << i);
+	}
+	return r;
+}
+
+static void blitMove(struct AmiBlitter* b, int channel, bool rowEnds) {
+	int32_t const by = 2 + (rowEnds ? b->modulo[channel] : 0);
+	b->pointer[channel] += (uint32_t) (b->con1 & 2 ? -by : by);
+}
+
+// The word's sources are in: works out D
+static void blitWord(struct AmiBlitter* b) {
+	uint16_t v = b->data[0];
+	v &= b->x ? 0xFFFF : b->firstMask;
+	v &= b->x + 1 == b->width ? b->lastMask : 0xFFFF;
+	uint16_t const x = barrel(b->oldA, v, b->con0 >> 12, b->con1 & 2);
+	b->oldA = v;
+	uint16_t d = minterms((uint8_t) b->con0, x, b->holdB, b->data[2]);
+	if (b->con1 & 0x18) {
+		d = filled(b, d);
+	}
+	b->zero &= !d;
+	if (b->con0 & 0x100) {
+		b->result = d;
+		b->resultAt = b->pointer[3];
+		b->hasResult = 1;
+		blitMove(b, 3, b->x + 1 == b->width);
+	}
+	if (++b->x == b->width) {
+		b->x = 0;
+		b->fillCarry = b->con1 >> 2 & 1;
+		b->ending = ++b->y == b->height;
+	}
+}
+
+static void lineStep(struct AmiBlitter* b) {
+	uint16_t const con = b->con1;
+	bool const minus = con & 0x40;
+	int across = 0, down = 0;
+	// The way it always goes, and the one it sometimes does
+	*(con & 0x10 ? &across : &down) = con & 4 ? -1 : 1;
+	if (!minus) {
+		*(con & 0x10 ? &down : &across) = con & 8 ? -1 : 1;
+	}
+	unsigned const shift = b->con0 >> 12;
+	if (across > 0 && shift == 15) {
+		b->pointer[2] += 2;
+	} else if (across < 0 && !shift) {
+		b->pointer[2] -= 2;
+	}
+	b->con0 = (uint16_t) ((b->con0 & 0xFFF) | ((shift + (unsigned) across) & 15) << 12);
+	if (down) {
+		b->pointer[2] += (uint32_t) (int32_t) (down * b->modulo[2]);
+		b->dot = 0;
+	}
+	b->pointer[0] = (b->pointer[0] & 0xFFFF0000) | (uint16_t) (b->pointer[0] + (uint32_t) (int32_t) b->modulo[minus ? 1 : 0]);
+	b->con1 = (uint16_t) ((con & 0x0FBF) | (b->pointer[0] & 0x8000 ? 0x40 : 0) | ((con & 0xF000) - 0x1000));
+}
+
+static bool lineSlot(struct Ami* a, struct AmiBlitter* b, bool taken) {
+	// Four clocks a dot: C comes in in the second and D goes out in the fourth
+	bool const bus = b->step & 1;
+	if (bus && taken) {
+		return false;
+	}
+	if (b->step == 1) {
+		b->data[2] = b->con0 & 0x200 ? fetch(a, b->pointer[2]) : b->data[2];
+	} else if (b->step == 2) {
+		uint16_t x = (uint16_t) ((b->data[0] & b->firstMask) >> (b->con0 >> 12));
+		if (b->con1 & 2 && b->dot) {
+			x = 0;
+		}
+		b->dot = 1;
+		uint16_t const y = b->data[1] >> (b->con1 >> 12) & 1 ? 0xFFFF : 0;
+		b->result = minterms((uint8_t) b->con0, x, y, b->data[2]);
+		b->zero &= !b->result;
+	} else if (b->step == 3) {
+		if (b->con0 & 0x200) {
+			store(a, b->y ? b->pointer[2] : b->pointer[3], b->result);
+		}
+		lineStep(b);
+		b->pointer[3] = b->pointer[2];
+		b->busy = ++b->y < b->height;
+	}
+	b->step = (b->step + 1) & 3;
+	return bus;
+}
+
+static bool blitSlot(struct Ami* a, bool taken) {
+	struct AmiChips* const c = &a->m.chips;
+	struct AmiBlitter* const b = &c->blit;
+	if (!b->busy || !dma(c, DMA_BLIT)) {
+		return false;
+	}
+	if (b->wait) {
+		b->wait -= !taken;
+		return false;
+	}
+	bool used = false;
+	if (b->con1 & 1) {
+		used = lineSlot(a, b, taken);
+	} else if (b->ending) {
+		// The last word's way out
+		if (b->ending == 1) {
+			b->ending = 2;
+		} else if (!b->hasResult) {
+			b->busy = 0;
+		} else if (!taken) {
+			store(a, b->resultAt, b->result);
+			b->busy = b->hasResult = 0;
+			used = true;
+		}
+	} else {
+		unsigned const use = b->con0 >> 8 & 15;
+		const char* const sequence = sequences[use];
+		// (Filling takes a clock more where C leaves none for it)
+		bool const more = b->con1 & 0x18 && (use & 3) == 1;
+		char const slot = sequence[b->step] ? sequence[b->step] : '-';
+		if (slot != '-' && !(slot == 'D' && !b->hasResult)) {
+			if (taken) {
+				return false;
+			}
+			used = true;
+			if (slot == 'D') {
+				store(a, b->resultAt, b->result);
+				b->hasResult = 0;
+			} else {
+				int const n = slot - 'A';
+				uint16_t const data = fetch(a, b->pointer[n]);
+				blitMove(b, n, b->x + 1 == b->width);
+				if (n == 1) {
+					loadB(b, data);
+				} else {
+					b->data[n] = data;
+				}
+			}
+		}
+		b->step++;
+		if (b->step >= strlen(sequence) + more) {
+			b->step = 0;
+			blitWord(b);
+		}
+	}
+	if (!b->busy) {
+		raise(a, INT_BLIT);
+	}
+	return used;
+}
+
+// --- A colour clock
+
+static void lineStart(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	c->h = 0;
+	ciasRun(a);
+	ciaTod(&a->m.cia[1]);
+	if (++c->v >= c->fieldLines + 256u) {
+		c->v = 0;
+		c->longField = c->con0 & 4 ? !c->longField : c->longField;
+		c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
+		ciaTod(&a->m.cia[0]);
+		copperJump(c, 0);
+		raise(a, INT_VBLANK);
+	}
+	ciasNext(a);
+	levels(a);
+	if (c->v == (c->windowStart >> 8)) {
+		c->windowOpen = 1;
+	}
+	if (c->v == ((c->windowStop >> 8) | (~c->windowStop >> 7 & 0x100))) {
+		c->windowOpen = 0;
+	}
+	c->windowOpen = c->v ? c->windowOpen : 0;
+	for (int i = 0; i < 4; i++) {
+		c->drive[i].speed += c->drive[i].motor && c->drive[i].speed < SPIN_UP ? AMI_LINE_CLOCKS : 0;
+	}
+}
+
+// True when the CPU, wanting the bus, got it
+static bool clockRun(struct Ami* a, bool cpu) {
+	struct AmiChips* const c = &a->m.chips;
+	if (c->clock >= c->ciaCheck) {
+		ciasRun(a);
+	}
+	denise(a);
+	bool taken = false;
+	uint16_t const h = c->h;
+	if (h & 1 && h < 0x35) {
+		if (h <= 5) {
+			taken = true;   // refresh, whose fourth is at the end of the line
+		} else if (h <= 0x0B) {
+			taken = diskSlot(a);
+		} else if (h >= 0x0D && h <= 0x13) {
+			int const n = (h - 0x0D) >> 1;
+			struct AmiSound* const s = &c->sound[n];
+			if (s->request && dma(c, 1u << n)) {
+				s->request = 0;
+				uint16_t const data = fetch(a, s->pointer);
+				s->pointer += 2;
+				soundData(a, n, data);
+				taken = true;
+			}
+		}
+	} else if (h == 0xE2) {
+		taken = true;
+	}
+	taken |= planeSlot(a);
+	if (!taken && h & 1 && h >= 0x15 && h < 0x35) {
+		taken = spriteSlot(a);
+	}
+	if (!(h & 1)) {
+		taken |= copperSlot(a, taken);
+	}
+	// The blitter lets the CPU by when it has waited for three clocks, unless it's told to be nasty
+	struct AmiBlitter* const b = &c->blit;
+	bool const yields = cpu && !(c->dmacon & DMA_NASTY) && b->starved >= 3 && !taken;
+	bool const blit = blitSlot(a, taken || yields);
+	b->starved = !cpu || yields ? 0 : (uint8_t) (b->starved + (blit && b->starved < 3));
+	bool const granted = cpu && !taken && !blit;
+	soundRun(a);
+	disksTurn(a);
+	c->clock++;
+	if (++c->h == AMI_LINE_CLOCKS) {
+		lineStart(a);
+	}
+	return granted;
+}
+
+void chipsRun(struct Ami* a, uint64_t clock) {
+	while (a->m.chips.clock < clock) {
+		clockRun(a, false);
+	}
+}
+
+void chipsGrant(struct Ami* a, uint64_t clock) {
+	chipsRun(a, clock);
+	while (!clockRun(a, true)) {
+	}
+}
+
+// --- The registers
+
+static uint16_t setClear(uint16_t was, uint16_t data, uint16_t mask) {
+	return data & 0x8000 ? was | (data & mask) : was & (uint16_t) ~(data & mask);
+}
+
+static void setHigh(uint32_t* p, uint16_t data) { *p = (*p & 0xFFFF) | (uint32_t) (data & 31) << 16; }
+static void setLow(uint32_t* p, uint16_t data) { *p = (*p & 0xFFFF0000) | (data & 0xFFFE); }
+static void setHalf(uint32_t* p, uint32_t reg, uint16_t data) {
+	if (reg & 2) {
+		setLow(p, data);
+	} else {
+		setHigh(p, data);
+	}
+}
+
+uint16_t chipsRead(struct Ami* a, uint32_t reg) {
+	struct AmiChips* const c = &a->m.chips;
+	switch (reg) {
+	case 0x002: return (uint16_t) ((c->dmacon & 0x7FF) | c->blit.busy << 14 | c->blit.zero << 13);
+	case 0x004: return (uint16_t) (c->longField << 15 | (a->ntsc ? 0x1000 : 0) | c->v >> 8);
+	case 0x006: return (uint16_t) ((c->v & 0xFF) << 8 | c->h);
+	case 0x00A: return c->mouse[0];
+	case 0x00C: return c->mouse[1];
+	case 0x00E: {
+		uint16_t const v = c->clxdat;
+		c->clxdat = 0;
+		return v | 0x8000;
+	}
+	case 0x010: return c->adkcon;
+	case 0x012: case 0x014: return 0;
+	case 0x016: return (uint16_t) ((c->potgo | ~c->potgo >> 1) & 0x5500);   // a pin that isn't driven is pulled up
+	case 0x018: return (uint16_t) (0x0800 | (c->intreq & INT_RBF) << 3 | (c->serialLeft ? 0 : 0x3000));
+	case 0x01A: {
+		uint16_t const v = (uint16_t) (c->diskByte | (c->diskOn && dma(c, DMA_DISK) ? 0x4000 : 0) | (c->diskLength & 0x4000) >> 1 |
+			(c->diskShift == c->diskSync) << 12);
+		c->diskByte &= 0xFF;
+		return v;
+	}
+	case 0x01C: return c->intena;
+	case 0x01E: return c->intreq;
+	}
+	// One that can't be read has a write done to it, with what's on the bus
+	return 0xFFFF;
+}
+
+void chipsWrite(struct Ami* a, uint32_t reg, uint16_t data) {
+	struct AmiChips* const c = &a->m.chips;
+	struct AmiBlitter* const b = &c->blit;
+	if (reg >= 0x180) {
+		if (reg < 0x1C0) {
+			c->color[(reg - 0x180) >> 1] = data & 0xFFF;
+		}
+		return;
+	}
+	if (reg >= 0x140) {
+		spriteWrite(&c->sprite[(reg - 0x140) >> 3], reg >> 1 & 3, data);
+		return;
+	}
+	if (reg >= 0x120) {
+		setHalf(&c->sprite[(reg - 0x120) >> 2].pointer, reg, data);
+		return;
+	}
+	if (reg >= 0x110) {
+		if (reg < 0x11C) {
+			c->planes[(reg - 0x110) >> 1] = data;
+		}
+		if (reg == 0x110) {
+			planesFetched(c);
+		}
+		return;
+	}
+	if (reg >= 0x0E0 && reg < 0x0F8) {
+		setHalf(&c->planePointer[(reg - 0x0E0) >> 2], reg, data);
+		return;
+	}
+	if (reg >= 0x0A0 && reg < 0x0E0) {
+		int const n = (int) (reg - 0x0A0) >> 4;
+		struct AmiSound* const s = &c->sound[n];
+		switch (reg & 14) {
+		case 0: setHigh(&s->start, data); break;
+		case 2: setLow(&s->start, data); break;
+		case 4: s->length = data; break;
+		case 6: s->period = data; break;
+		case 8: s->volume = data & 0x40 ? 64 : data & 0x3F; break;
+		case 10: soundData(a, n, data); break;
+		}
+		return;
+	}
+	if (reg >= 0x048 && reg < 0x058) {
+		static const uint8_t channel[] = { 2, 1, 0, 3 };
+		setHalf(&b->pointer[channel[(reg - 0x048) >> 2]], reg, data);
+		return;
+	}
+	switch (reg) {
+	case 0x020: case 0x022: setHalf(&c->diskPointer, reg, data); break;
+	case 0x024: diskLength(c, data); break;
+	case 0x02A: c->longField = data >> 15; c->v = (uint16_t) ((c->v & 0xFF) | (data & 1) << 8); break;
+	case 0x02E: c->copDanger = data >> 1 & 1; break;
+	case 0x030: c->serdat = data; c->serialLeft = 10u * ((c->serper & 0x7FFFu) + 1); break;
+	case 0x032: c->serper = data; break;
+	case 0x034: c->potgo = data; break;
+	case 0x036: c->mouse[0] = c->mouse[1] = (uint16_t) ((c->mouse[0] & 0x0303) | (data & 0xFCFC)); break;
+	case 0x040: b->con0 = data; break;
+	case 0x042: b->con1 = data; break;
+	case 0x044: b->firstMask = data; break;
+	case 0x046: b->lastMask = data; break;
+	case 0x058: blitStart(c, data); break;
+	case 0x060: b->modulo[2] = (int16_t) (data & 0xFFFE); break;
+	case 0x062: b->modulo[1] = (int16_t) (data & 0xFFFE); break;
+	case 0x064: b->modulo[0] = (int16_t) (data & 0xFFFE); break;
+	case 0x066: b->modulo[3] = (int16_t) (data & 0xFFFE); break;
+	case 0x070: b->data[2] = data; break;
+	case 0x072: loadB(b, data); break;
+	case 0x074: b->data[0] = data; break;
+	case 0x07E: c->diskSync = data; break;
+	case 0x080: case 0x082: setHalf(&c->copStart[0], reg, data); break;
+	case 0x084: case 0x086: setHalf(&c->copStart[1], reg, data); break;
+	case 0x088: copperJump(c, 0); break;
+	case 0x08A: copperJump(c, 1); break;
+	case 0x08E: c->windowStart = data; break;
+	case 0x090: c->windowStop = data; break;
+	case 0x092: c->fetchStart = data & 0xFC; break;
+	case 0x094: c->fetchStop = data & 0xFC; break;
+	case 0x096: c->dmacon = setClear(c->dmacon, data, 0x7FF); break;
+	case 0x098: c->clxcon = data; break;
+	case 0x09A: c->intena = setClear(c->intena, data, 0x7FFF); levels(a); break;
+	case 0x09C: c->intreq = setClear(c->intreq, data, 0x3FFF); levels(a); break;
+	case 0x09E: c->adkcon = setClear(c->adkcon, data, 0x7FFF); break;
+	case 0x100: c->con0 = data; break;
+	case 0x102: c->con1 = data; break;
+	case 0x104: c->con2 = data; break;
+	case 0x108: c->planeModulo[0] = (int16_t) (data & 0xFFFE); break;
+	case 0x10A: c->planeModulo[1] = (int16_t) (data & 0xFFFE); break;
+	}
+}
+
+// --- The CIAs' registers and pins
+
+uint8_t ciasRead(struct Ami* a, int which, unsigned reg) {
+	ciasRun(a);
+	struct Cia* const c = &a->m.cia[which];
+	if (!which) {
+		c->inA = (uint8_t) (0xC3 | driveLines(a));
+	}
+	uint8_t const v = ciaRead(c, reg);
+	ciasNext(a);
+	levels(a);
+	return v;
+}
+
+void ciasWrite(struct Ami* a, int which, unsigned reg, uint8_t data) {
+	ciasRun(a);
+	struct Cia* const c = &a->m.cia[which];
+	uint8_t const was = ciaPortB(c);
+	ciaWrite(c, reg, data);
+	if (which && ciaPortB(c) != was) {
+		drivePort(a, was, ciaPortB(c));
+	}
+	ciasNext(a);
+	levels(a);
+}
+
+// --- Power
+
+void chipsReset(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	c->dmacon = c->intena = c->intreq = c->adkcon = 0;
+	c->con0 = 0;
+	c->copState = COP_OFF;
+	c->blit.busy = 0;
+	c->diskOn = 0;
+	ciasRun(a);
+	ciaReset(&a->m.cia[0]);
+	ciaReset(&a->m.cia[1]);
+	for (int i = 0; i < 4; i++) {
+		c->drive[i].motor = 0;
+	}
+	diskSeek(a);
+	ciasNext(a);
+	levels(a);
+}
+
+void chipsPower(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	memset(c, 0, sizeof(*c));
+	c->longField = 1;
+	c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256);
+	c->diskAt.random = 1;
+	c->diskSync = 0x4489;
+	ciaPower(&a->m.cia[0], CIA_8520);
+	ciaPower(&a->m.cia[1], CIA_8520);
+	chipsReset(a);
+}
+
+void chipsLoaded(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	c->h %= AMI_LINE_CLOCKS;
+	c->v &= 511;
+	c->longField &= 1;
+	c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
+	c->fetchAt &= 7;
+	// (The chips are up to a wait for the bus away from the 68000, and the CIAs a line behind)
+	uint64_t const now = a->m.clock / 2;
+	c->clock = c->clock + 1000 > now && c->clock < now + 1000 ? c->clock : now;
+	c->ciaAt = c->ciaAt <= c->clock / 5 && c->ciaAt + 1000 > c->clock / 5 ? c->ciaAt : c->clock / 5;
+	c->diskCount = c->diskCount > 4 ? 0 : c->diskCount;
+	uint32_t const hz = (uint32_t) amiClockHz(a) / 2;
+	c->turn %= ARQ_DISK_TURN;
+	c->turnRest %= hz;
+	c->samplePhase %= hz;
+	c->heardClocks = c->heardClocks < 0 || c->heardClocks > 255 ? 0 : c->heardClocks;
+	c->heard[0] %= 1 << 24;
+	c->heard[1] %= 1 << 24;
+	struct AmiBlitter* const b = &c->blit;
+	b->busy &= 1, b->zero &= 1, b->fillCarry &= 1;
+	b->step &= 3;
+	unsigned const words = (unsigned) strlen(sequences[b->con0 >> 8 & 15]);
+	b->step = b->con1 & 1 || b->step < words ? b->step : 0;
+	if (b->busy) {   // (starting one sets these)
+		b->width = b->width && b->width <= 64 ? b->width : 1;
+		b->height = b->height && b->height <= 1024 ? b->height : 1;
+		b->x %= b->width;
+		b->y %= b->height;
+	}
+	for (int i = 0; i < 4; i++) {
+		c->drive[i].cylinder = c->drive[i].cylinder > 83 ? 83 : c->drive[i].cylinder;
+		c->sound[i].volume = c->sound[i].volume > 64 ? 64 : c->sound[i].volume;
+		c->sound[i].wait = c->sound[i].wait > 65536 ? 65536 : c->sound[i].wait;
+		c->sound[i].state = c->sound[i].state > SOUND_LOW ? SOUND_OFF : c->sound[i].state;
+	}
+	for (int i = 0; i < 8; i++) {
+		c->sprite[i].left = c->sprite[i].left > 16 ? 0 : c->sprite[i].left;
+	}
+	for (int i = 0; i < 2; i++) {
+		a->m.cia[i].kind = CIA_8520;
+		a->m.cia[i].irq &= 1;
+	}
+	struct ArqDiskAt const at = c->diskAt;
+	uint32_t const ends = c->diskEnds;
+	diskSeek(a);
+	if (c->selected < NO_DRIVE) {
+		if (at.cell == c->diskAt.cell && at.zone == c->diskAt.zone && ends == c->diskEnds) {
+			c->diskAt.random = at.random ? at.random : 1;   // (seeking uses one up)
+		}
+	}
+	ciasNext(a);
+	levels(a);
+}

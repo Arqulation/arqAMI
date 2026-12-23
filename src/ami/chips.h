@@ -1,0 +1,105 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef AMI_CHIPS_H
+#define AMI_CHIPS_H
+
+// What Agnus, Denise and Paula remember, and the disk drives (chips.c). All of it is a save state's.
+
+#include "disk.h"
+
+#include <stdbool.h>
+#include <stdint.h>
+
+struct AmiSound {
+	uint32_t start, pointer;
+	uint16_t length, period, left;   // left: words of the block
+	uint16_t data, playing;          // the word waiting and the one being heard
+	uint32_t wait;                   // colour clocks to the next byte
+	uint8_t volume, state;
+	int8_t out;
+	uint8_t request, ended;          // a word is wanted; the block began again, and the interrupt for it is due
+	uint8_t second;                  // of a pair that modulates both volume and period
+};
+
+struct AmiSprite {
+	uint32_t pointer;
+	uint16_t pos, ctl, dataA, dataB;
+	uint16_t shiftA, shiftB;
+	uint8_t armed, left, on;
+};
+
+struct AmiBlitter {
+	uint32_t pointer[4];             // A, B, C, D
+	int16_t modulo[4];
+	uint16_t data[3], con0, con1, firstMask, lastMask;
+	uint16_t oldA, oldB, holdB;
+	uint16_t width, height, x, y;    // in words and lines, and where it is
+	uint16_t result;                 // the word on its way out
+	uint32_t resultAt;
+	uint8_t busy, zero, hasResult, step, wait, fillCarry, dot, ending, starved;
+};
+
+struct AmiDrive {
+	uint8_t cylinder, motor, changed;   // changed: the disk was taken out, and no step since
+	uint32_t speed;                     // colour clocks since the motor started, up to full speed
+};
+
+struct AmiChips {
+	uint64_t clock;                  // colour clocks gone by since power
+	uint16_t v, h;                   // the beam: the colour clock that's next
+	uint8_t longField, fieldLines;
+	uint16_t dmacon, intena, intreq, adkcon;
+
+	// Agnus: bitplanes and the copper
+	uint32_t planePointer[6];
+	int16_t planeModulo[2];
+	uint16_t windowStart, windowStop, fetchStart, fetchStop;
+	uint8_t windowOpen, fetching, fetchLast, fetchAt;
+	uint32_t copStart[2], copPointer;
+	uint16_t copWord[2];
+	uint8_t copState, copDanger, copSkip;
+	struct AmiBlitter blit;
+
+	// Denise
+	uint16_t con0, con1, con2, planes[6], shift[6];
+	uint8_t planesNew;               // a bit for the odd ones and one for the even, until they're loaded
+	uint8_t windowOn;
+	uint16_t color[32], held;        // held: hold-and-modify's last colour
+	uint16_t clxcon, clxdat;
+	struct AmiSprite sprite[8];
+	uint16_t mouse[2];
+
+	// Paula
+	struct AmiSound sound[4];
+	int32_t heard[2], heardClocks;   // since the last sample
+	uint32_t samplePhase;
+	uint16_t potgo, serper, serdat;
+	uint32_t serialLeft;
+	uint32_t diskPointer;
+	uint16_t diskLength, diskSync, diskShift, diskByte, diskWords[4];
+	uint8_t diskBits, diskWaiting, diskCount, diskOn;   // waiting: for the sync word; count: words held
+	struct ArqDiskAt diskAt;
+	uint32_t diskEnds;               // when the cell under the head ends, in nanoseconds of the turn
+	uint32_t turn, turnRest;         // how far the disks have turned, and the part of a nanosecond
+
+	struct AmiDrive drive[4];
+	uint8_t selected;                // the drive that's reading, or 4
+	uint64_t ciaCheck, ciaAt;        // when the CIAs need looking at, and the E cycles they've run
+};
+
+struct Ami;
+void chipsPower(struct Ami* ami);
+void chipsReset(struct Ami* ami);                    // the 68000's RESET, or the keyboard's
+void chipsRun(struct Ami* ami, uint64_t clock);      // up to a colour clock
+// Runs on until the CPU has a slot on the chip bus, which is used up; from a colour clock on
+void chipsGrant(struct Ami* ami, uint64_t clock);
+uint16_t chipsRead(struct Ami* ami, uint32_t reg);
+void chipsWrite(struct Ami* ami, uint32_t reg, uint16_t data);
+void ciasRun(struct Ami* ami);                       // to the present
+uint8_t ciasRead(struct Ami* ami, int which, unsigned reg);
+void ciasWrite(struct Ami* ami, int which, unsigned reg, uint8_t data);
+void chipsLoaded(struct Ami* ami);                   // makes a loaded state safe
+void chipsDiskChanged(struct Ami* ami, int drive);
+
+#endif

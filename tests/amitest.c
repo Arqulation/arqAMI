@@ -64,7 +64,11 @@ int main(void) {
 	amiRunFrame(&ami);
 	uint8_t* const third = malloc(size);
 	amiSaveState(&ami, third);
-	check("and plays on the same", memcmp(again, third, size), 0);
+	size_t differs = 0;
+	while (differs < size && again[differs] == third[differs]) {
+		differs++;
+	}
+	check("and plays on the same, up to its end", (long long) differs, (long long) size);
 	check("a short one doesn't", amiLoadState(&ami, state, size - 1), 0);
 	uint32_t seed = 1;
 	for (int i = 0; i < 300; i++) {
