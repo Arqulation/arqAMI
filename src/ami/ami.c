@@ -156,12 +156,12 @@ void amiRunFrame(struct Ami* a) {
 	a->m.frameEnd = c->clock * 2 + left;
 	amiCpuRun();
 	chipsRun(a, a->m.frameEnd / 2);
-	chipsDraw(a);
+	chipsFinish(a);
 }
 
 // --- Save states: "arqAMI", a version and the model; the machine, the CPU and the memory it has
 
-enum { STATE_VERSION = 8, STATE_HEAD = 16 };
+enum { STATE_VERSION = 9, STATE_HEAD = 16 };
 
 size_t amiStateSize(const struct Ami* a) {
 	return STATE_HEAD + sizeof(a->m) + amiCpuStateSize() + amiModels[a->model].chipSize + amiModels[a->model].slowSize;

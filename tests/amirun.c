@@ -101,7 +101,7 @@ int main(int argc, char** argv) {
 	bool const eachFrame = getenv("FRAMES") != NULL, states = getenv("STATES") != NULL;
 	amiPower(&ami);
 	uint8_t* const state = malloc(amiStateSize(&ami));
-	uLong pictures = crc32(0, NULL, 0), last = 0;
+	uLong pictures = crc32(0, NULL, 0), sound = pictures, last = 0;
 	int const frames = atoi(argv[3]);
 	for (int frame = 0; frame < frames; frame++) {
 		giveInput(getenv("INPUT"), frame);
@@ -118,6 +118,7 @@ int main(int argc, char** argv) {
 		amiRunFrame(&ami);
 		last = crc32(crc32(0, NULL, 0), (const Bytef*) ami.picture, sizeof(ami.picture));
 		pictures = crc32(pictures, (const Bytef*) &last, sizeof(last));
+		sound = crc32(sound, (const Bytef*) ami.samples, (uInt) ami.soundFrames * 4);
 		if (eachFrame) {
 			printf("%d %08lx %06x\n", frame, last, (unsigned) amiCpuPc());
 		}
@@ -129,7 +130,7 @@ int main(int argc, char** argv) {
 		fclose(dump);
 	}
 	uLong const memory = crc32(crc32(crc32(0, NULL, 0), ami.chip, amiModels[ami.model].chipSize), ami.slow, amiModels[ami.model].slowSize);
-	printf("picture %08lx all %08lx memory %08lx pc %06x\n", last, pictures, memory, (unsigned) amiCpuPc());
+	printf("picture %08lx all %08lx sound %08lx memory %08lx pc %06x\n", last, pictures, sound, memory, (unsigned) amiCpuPc());
 	if (argc > 4) {
 		writePicture(argv[4]);
 	}

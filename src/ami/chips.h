@@ -57,6 +57,7 @@ struct AmiKeyboard {
 
 struct AmiChips {
 	uint64_t clock;                  // colour clocks gone by since power
+	uint64_t soundAt, soundCheck, turnAt, turnCheck;   // up to where the sound and the disks are, and when they need a look
 	uint16_t v, h;                   // the beam: the colour clock that's next
 	uint8_t longField, fieldLines;
 	uint16_t dmacon, intena, intreq, adkcon;
@@ -121,7 +122,7 @@ void irqArrives(struct Ami* ami);   // the oldest change of interrupt level gets
 void ciasRun(struct Ami* ami);                       // to the present
 uint8_t ciasRead(struct Ami* ami, int which, unsigned reg);
 void ciasWrite(struct Ami* ami, int which, unsigned reg, uint8_t data);
-void chipsDraw(struct Ami* ami);                     // brings the picture up to the beam
+void chipsFinish(struct Ami* ami);                   // brings the picture, the sound and the disks up to the beam
 void chipsInput(struct Ami* ami);                    // takes a frame's input
 void chipsLoaded(struct Ami* ami);                   // makes a loaded state safe
 void chipsDiskLeaves(struct Ami* ami, int drive);     // before a disk is taken out

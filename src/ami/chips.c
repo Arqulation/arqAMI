@@ -91,6 +91,9 @@ void ciasRun(struct Ami* a) {
 
 // --- The disk drives
 
+static uint32_t colorHz(const struct Ami* a) { return a->ntsc ? 3579545 : 3546895; }
+static void disksTurn(struct Ami* a, uint64_t until);
+
 static uint8_t driveLines(const struct Ami* a) {
 	const struct AmiChips* const c = &a->m.chips;
 	uint8_t const port = ciaPortB(&a->m.cia[1]);
@@ -114,7 +117,7 @@ static void writeOut(struct Ami* a) {
 	if (c->writeCount && c->selected < NO_DRIVE) {
 		uint64_t const clocks = (uint64_t) c->writeCount * 16 * c->writeCell;
 		arqDiskWrite(a->disks[c->selected], c->headCylinder, c->headSide, c->writeAt, a->m.written, c->writeCount * 16u,
-			(uint32_t) (clocks * 1000000000 / ((uint32_t) amiClockHz(a) / 2)));
+			(uint32_t) (clocks * 1000000000 / (colorHz(a))));
 	}
 	c->writeCount = 0;
 }
@@ -122,6 +125,8 @@ static void writeOut(struct Ami* a) {
 // Which track is under the head now
 static void diskSeek(struct Ami* a, bool anew) {
 	struct AmiChips* const c = &a->m.chips;
+	disksTurn(a, c->clock);
+	c->turnCheck = c->clock;
 	uint8_t const port = ciaPortB(&a->m.cia[1]), side = !(port & 4);
 	uint8_t const was = c->selected;
 	uint8_t now = NO_DRIVE;
@@ -173,6 +178,8 @@ static void drivePort(struct Ami* a, uint8_t was, uint8_t now) {
 
 void chipsDiskLeaves(struct Ami* a, int drive) {
 	if (a->m.chips.selected == drive) {
+		disksTurn(a, a->m.chips.clock);
+		a->m.chips.turnCheck = a->m.chips.clock;
 		writeOut(a);
 		a->m.chips.selected = NO_DRIVE;
 	}
@@ -238,16 +245,15 @@ static void diskWrite(struct Ami* a) {
 	}
 }
 
-static void disksTurn(struct Ami* a) {
+// The colour clocks that can go by before the disk's next cell, or the next turn, may need a look
+static uint32_t turnQuiet(const struct Ami* a) {
+	const struct AmiChips* const c = &a->m.chips;
+	uint32_t const next = c->selected < NO_DRIVE && c->diskEnds < ARQ_DISK_TURN ? c->diskEnds : ARQ_DISK_TURN;
+	return c->writing || next <= c->turn ? 0 : (next - c->turn - 1) / (1000000000 / colorHz(a) + 1);
+}
+
+static void turnClock(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
-	uint32_t const hz = (uint32_t) amiClockHz(a) / 2;
-	uint32_t const whole = 1000000000 / hz;
-	c->turn += whole;
-	c->turnRest += 1000000000 - whole * hz;
-	if (c->turnRest >= hz) {
-		c->turnRest -= hz;
-		c->turn++;
-	}
 	if (c->writing) {
 		diskWrite(a);
 	} else if (c->selected < NO_DRIVE) {
@@ -267,6 +273,25 @@ static void disksTurn(struct Ami* a) {
 			levels(a, a->m.chips.clock);
 		}
 	}
+}
+
+// The disks turn up to a colour clock. It's put off like the picture: until turnCheck, or something looks
+static void disksTurn(struct Ami* a, uint64_t until) {
+	struct AmiChips* const c = &a->m.chips;
+	uint32_t const hz = colorHz(a), whole = 1000000000 / hz, rest = 1000000000 % hz;
+	while (c->turnAt < until) {
+		uint32_t const quiet = turnQuiet(a);
+		uint64_t const left = until - c->turnAt;
+		uint32_t const n = !quiet ? 1 : quiet < left ? quiet : (uint32_t) left;
+		uint64_t const parts = c->turnRest + (uint64_t) rest * n;
+		c->turn += whole * n + (uint32_t) (parts / hz);
+		c->turnRest = (uint32_t) (parts % hz);
+		c->turnAt += n;
+		if (!quiet) {
+			turnClock(a);
+		}
+	}
+	c->turnCheck = c->turnAt + turnQuiet(a);
 }
 
 // The disk's slot: a word to memory, or from it
@@ -296,6 +321,8 @@ static bool diskSlot(struct Ami* a) {
 
 static void diskLength(struct Ami* a, uint16_t data) {
 	struct AmiChips* const c = &a->m.chips;
+	disksTurn(a, c->clock);
+	c->turnCheck = c->clock;
 	// It starts on the second write with the top bit set
 	if (data & 0x8000 && c->diskLength & 0x8000 && data & 0x3FFF) {
 		if (c->writing) {
@@ -413,31 +440,69 @@ static void soundTick(struct Ami* a, int n) {
 	}
 }
 
-static void soundRun(struct Ami* a) {
-	struct AmiChips* const c = &a->m.chips;
-	int32_t level[4];
+// The colour clocks in which the channels, and the serial port, do nothing but count
+static uint32_t soundQuiet(const struct AmiChips* c) {
+	uint32_t quiet = c->serialLeft ? c->serialLeft - 1 : UINT32_MAX;
 	for (int n = 0; n < 4; n++) {
-		soundTick(a, n);
-		level[n] = c->sound[n].out * c->sound[n].volume;
-	}
-	c->heard[0] += level[0] + level[3];
-	c->heard[1] += level[1] + level[2];
-	c->heardClocks++;
-	c->samplePhase += AMI_SOUND_HZ;
-	uint32_t const hz = (uint32_t) amiClockHz(a) / 2;
-	if (c->samplePhase >= hz) {
-		c->samplePhase -= hz;
-		if (a->soundFrames < AMI_SOUND_MOST) {
-			a->samples[2 * a->soundFrames] = (int16_t) (c->heard[0] * 3 / 2 / c->heardClocks);
-			a->samples[2 * a->soundFrames + 1] = (int16_t) (c->heard[1] * 3 / 2 / c->heardClocks);
-			a->soundFrames++;
+		const struct AmiSound* const s = &c->sound[n];
+		if (s->state >= SOUND_HIGH) {
+			quiet = s->wait <= 1 ? 0 : s->wait - 1 < quiet ? s->wait - 1 : quiet;
+		} else if (dma(c, 1u << n) ? s->state == SOUND_OFF : s->state) {
+			quiet = 0;
 		}
-		c->heard[0] = c->heard[1] = c->heardClocks = 0;
 	}
-	// The serial port sends to nobody
-	if (c->serialLeft && !--c->serialLeft) {
-		raise(a, INT_TBE);
+	return quiet;
+}
+
+// The sound up to a colour clock. It's put off too: until soundCheck, or something it depends on is about to change
+static void soundRun(struct Ami* a, uint64_t until) {
+	struct AmiChips* const c = &a->m.chips;
+	uint32_t const hz = colorHz(a);
+	while (c->soundAt < until) {
+		uint32_t const quiet = soundQuiet(c);
+		uint64_t const left = until - c->soundAt;
+		uint32_t n = !quiet ? 1 : quiet < left ? quiet : (uint32_t) left;
+		c->soundAt += n;
+		for (int i = 0; i < 4; i++) {
+			if (!quiet) {
+				soundTick(a, i);
+			} else if (c->sound[i].state >= SOUND_HIGH) {
+				c->sound[i].wait -= n;
+			}
+		}
+		// The serial port sends to nobody
+		if (c->serialLeft && !(c->serialLeft -= n)) {
+			raise(a, INT_TBE);
+		}
+		int32_t level[4];
+		for (int i = 0; i < 4; i++) {
+			level[i] = c->sound[i].out * c->sound[i].volume;
+		}
+		while (n) {
+			uint32_t const sample = (hz - c->samplePhase + AMI_SOUND_HZ - 1) / AMI_SOUND_HZ, some = n < sample ? n : sample;
+			c->heard[0] += (level[0] + level[3]) * (int32_t) some;
+			c->heard[1] += (level[1] + level[2]) * (int32_t) some;
+			c->heardClocks += (int32_t) some;
+			c->samplePhase += AMI_SOUND_HZ * some;
+			n -= some;
+			if (c->samplePhase >= hz) {
+				c->samplePhase -= hz;
+				if (a->soundFrames < AMI_SOUND_MOST) {
+					a->samples[2 * a->soundFrames] = (int16_t) (c->heard[0] * 3 / 2 / c->heardClocks);
+					a->samples[2 * a->soundFrames + 1] = (int16_t) (c->heard[1] * 3 / 2 / c->heardClocks);
+					a->soundFrames++;
+				}
+				c->heard[0] = c->heard[1] = c->heardClocks = 0;
+			}
+		}
 	}
+	c->soundCheck = c->soundAt + soundQuiet(c);
+}
+
+// Before a change to what the sound depends on, which it looks at in the next clock
+static void soundChange(struct Ami* a) {
+	soundRun(a, a->m.chips.clock);
+	a->m.chips.soundCheck = a->m.chips.clock;
 }
 
 // --- Denise
@@ -769,7 +834,6 @@ static void denise(struct Ami* a) {
 	}
 }
 
-void chipsDraw(struct Ami* a) { denise(a); }
 
 static void deniseStart(struct Ami* a) {
 	tables();
@@ -1243,6 +1307,7 @@ static bool clockRun(struct Ami* a, bool cpu) {
 				s->request = 0;
 				uint16_t const data = fetch(a, s->pointer);
 				s->pointer += 2;
+				soundChange(a);
 				soundData(a, n, data);
 				taken = true;
 			}
@@ -1263,8 +1328,12 @@ static bool clockRun(struct Ami* a, bool cpu) {
 	bool const blit = blitSlot(a, taken || yields);
 	b->starved = !cpu || yields ? 0 : (uint8_t) (b->starved + (blit && b->starved < 3));
 	bool const granted = cpu && !taken && !blit;
-	soundRun(a);
-	disksTurn(a);
+	if (c->clock >= c->soundCheck) {
+		soundRun(a, c->clock + 1);
+	}
+	if (c->clock >= c->turnCheck) {
+		disksTurn(a, c->clock + 1);
+	}
 	c->clock++;
 	if (++c->h == AMI_LINE_CLOCKS) {
 		lineStart(a);
@@ -1403,6 +1472,7 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	if (reg >= 0x0A0 && reg < 0x0E0) {
 		int const n = (int) (reg - 0x0A0) >> 4;
 		struct AmiSound* const s = &c->sound[n];
+		soundChange(a);
 		switch (reg & 14) {
 		case 0: setHigh(&s->start, data); break;
 		case 2: setLow(&s->start, data); break;
@@ -1422,12 +1492,13 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	case 0x020: case 0x022: setHalf(&c->diskPointer, reg, data); break;
 	case 0x024: diskLength(a, data); break;
 	case 0x02A:
+		denise(a);
 		c->longField = data >> 15;
 		c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);   // this field's too
 		c->v = (uint16_t) ((c->v & 0xFF) | (data & 1) << 8);
 		break;
 	case 0x02E: c->copDanger = data >> 1 & 1; break;
-	case 0x030: c->serdat = data; c->serialLeft = 10u * ((c->serper & 0x7FFFu) + 1); break;
+	case 0x030: soundChange(a); c->serdat = data; c->serialLeft = 10u * ((c->serper & 0x7FFFu) + 1); break;
 	case 0x032: c->serper = data; break;
 	case 0x034: c->potgo = data; break;
 	case 0x036: c->mouse[0] = c->mouse[1] = (uint16_t) ((c->mouse[0] & 0x0303) | (data & 0xFCFC)); break;
@@ -1452,7 +1523,7 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	case 0x090: denise(a); c->windowStop = data; windowLines(c); break;
 	case 0x092: c->fetchStart = data & 0xFC; break;
 	case 0x094: c->fetchStop = data & 0xFC; break;
-	case 0x096: c->dmacon = setClear(c->dmacon, data, 0x7FF); break;
+	case 0x096: soundChange(a); c->dmacon = setClear(c->dmacon, data, 0x7FF); break;
 	case 0x098: denise(a); c->clxcon = data; break;
 	case 0x09A: c->intena = setClear(c->intena, data, 0x7FFF); levels(a, slot); break;
 	case 0x09C: c->intreq = setClear(c->intreq, data, 0x3FFF); levels(a, slot); break;
@@ -1499,9 +1570,16 @@ void ciasWrite(struct Ami* a, int which, unsigned reg, uint8_t data) {
 
 // --- Power
 
+void chipsFinish(struct Ami* a) {
+	denise(a);
+	soundRun(a, a->m.chips.clock);
+	disksTurn(a, a->m.chips.clock);
+}
+
 void chipsReset(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
 	denise(a);
+	soundChange(a);
 	c->dmacon = c->intena = c->intreq = c->adkcon = 0;
 	c->con0 = 0;
 	c->copState = COP_OFF;
@@ -1551,10 +1629,15 @@ void chipsLoaded(struct Ami* a) {
 	c->ciaAt = c->ciaAt <= c->clock / 5 && c->ciaAt + 1000 > c->clock / 5 ? c->ciaAt : c->clock / 5;
 	keyboardLoaded(a);
 	c->diskCount = c->diskCount > 4 ? 0 : c->diskCount;
-	uint32_t const hz = (uint32_t) amiClockHz(a) / 2;
+	uint32_t const hz = colorHz(a);
 	c->turn %= ARQ_DISK_TURN;
 	c->diskEnds %= ARQ_DISK_TURN + 1;
 	deniseStart(a);
+	// (What's put off may be behind, by less than a frame)
+	c->soundAt = c->soundAt <= c->clock && c->soundAt + 100000 > c->clock ? c->soundAt : c->clock;
+	c->turnAt = c->turnAt <= c->clock && c->turnAt + 100000 > c->clock ? c->turnAt : c->clock;
+	c->soundCheck = c->soundAt;
+	c->turnCheck = c->turnAt;
 	c->writing &= 1;
 	c->writeAt %= ARQ_DISK_TURN;
 	c->writeCell = c->writeCell == 14 ? 14 : 7;
@@ -1582,7 +1665,8 @@ void chipsLoaded(struct Ami* a) {
 		c->sound[i].wait = c->sound[i].wait > 65536 ? 65536 : c->sound[i].wait;
 		c->sound[i].state = c->sound[i].state > SOUND_LOW ? SOUND_OFF : c->sound[i].state;
 	}
-	c->drawn = c->drawTo = c->h;
+	c->drawTo = c->h;
+	c->drawn = c->drawn < c->h ? c->drawn : c->h;
 	for (int i = 0; i < 8; i++) {
 		c->sprite[i].left = c->sprite[i].left > 16 ? 0 : c->sprite[i].left;
 	}
