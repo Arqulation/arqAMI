@@ -88,6 +88,11 @@ struct AmiChips {
 	uint32_t diskPointer;
 	uint16_t diskLength, diskSync, diskShift, diskByte, diskWords[4];
 	uint8_t diskBits, diskWaiting, diskCount, diskOn;   // waiting: for the sync word; count: words held
+	// Writing: how many words (Ami's written) have gone to the head since writeAt, and the colour clocks the last
+	// has left
+	uint8_t writing;
+	uint16_t writeCount, writeLeft, writeCell;   // cell: how many clocks one is
+	uint32_t writeAt;
 	struct ArqDiskAt diskAt;
 	uint32_t diskEnds;               // when the cell under the head ends, in nanoseconds of the turn
 	uint32_t turn, turnRest;         // how far the disks have turned, and the part of a nanosecond
@@ -113,6 +118,7 @@ uint8_t ciasRead(struct Ami* ami, int which, unsigned reg);
 void ciasWrite(struct Ami* ami, int which, unsigned reg, uint8_t data);
 void chipsInput(struct Ami* ami);                    // takes a frame's input
 void chipsLoaded(struct Ami* ami);                   // makes a loaded state safe
+void chipsDiskLeaves(struct Ami* ami, int drive);     // before a disk is taken out
 void chipsDiskChanged(struct Ami* ami, int drive);
 
 // The keyboard (keyboard.c)

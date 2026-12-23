@@ -22,6 +22,7 @@ enum {
 	AMI_WIDTH = 4 * 188, AMI_HEIGHT = 2 * 288,
 	AMI_LINE_CLOCKS = 227, AMI_LINES_PAL = 313, AMI_LINES_NTSC = 263,   // (colour clocks; a long field's lines)
 	AMI_CHIP_MOST = 0x200000, AMI_SLOW_MOST = 0x180000, AMI_ROM_SIZE = 0x80000,
+	AMI_WRITTEN_MOST = 7168,   // (words: more than a turn of the disk)
 	AMI_DRIVES = 4, AMI_SOUND_MOST = 2048,
 };
 
@@ -62,6 +63,7 @@ struct Ami {
 		uint16_t bus;            // what was last on the bus
 		struct AmiChips chips;
 		struct Cia cia[2];
+		uint8_t written[AMI_WRITTEN_MOST * 2];   // what's being written to a disk, put on its track in one piece
 	} m;
 	uint8_t chip[AMI_CHIP_MOST], slow[AMI_SLOW_MOST];
 
@@ -74,7 +76,7 @@ struct Ami {
 bool amiSetRom(struct Ami* ami, const uint8_t* data, size_t size);
 // The CRC-32 that amiModels has for a ROM file: a 256 KB one's is the same stored twice over.
 uint32_t amiRomCrc(const uint8_t* data, size_t size);
-// Puts a disk in a drive (NULL takes it out); it belongs to the machine from then on.
+// Puts a disk in a drive (NULL takes it out). It stays the caller's, to close once it's out.
 void amiInsert(struct Ami* ami, int drive, struct ArqDisk* disk);
 void amiPower(struct Ami* ami);
 void amiRunFrame(struct Ami* ami);

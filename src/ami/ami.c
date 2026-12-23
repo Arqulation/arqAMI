@@ -43,9 +43,11 @@ bool amiSetRom(struct Ami* a, const uint8_t* data, size_t size) {
 }
 
 void amiInsert(struct Ami* a, int drive, struct ArqDisk* disk) {
-	arqDiskClose(a->disks[drive]);
-	a->disks[drive] = disk;
 	if (a->m.cia[1].kind == CIA_8520) {   // (it has been powered)
+		chipsDiskLeaves(a, drive);
+	}
+	a->disks[drive] = disk;
+	if (a->m.cia[1].kind == CIA_8520) {
 		chipsDiskChanged(a, drive);
 	}
 }
@@ -158,7 +160,7 @@ void amiRunFrame(struct Ami* a) {
 
 // --- Save states: "arqAMI", a version and the model; the machine, the CPU and the memory it has
 
-enum { STATE_VERSION = 3, STATE_HEAD = 16 };
+enum { STATE_VERSION = 4, STATE_HEAD = 16 };
 
 size_t amiStateSize(const struct Ami* a) {
 	return STATE_HEAD + sizeof(a->m) + amiCpuStateSize() + amiModels[a->model].chipSize + amiModels[a->model].slowSize;

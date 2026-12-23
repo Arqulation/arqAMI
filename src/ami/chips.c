@@ -80,10 +80,21 @@ static uint8_t driveLines(const struct Ami* a) {
 		}
 		lines &= d->motor && d->speed >= SPIN_UP && a->disks[i] ? (uint8_t) ~0x20 : 0xFF;
 		lines &= d->cylinder ? 0xFF : (uint8_t) ~0x10;
-		lines &= (uint8_t) ~0x08;                       // (writing isn't done yet, so every disk is protected)
+		// (No disk is write-protected: what's written is kept apart from the image)
 		lines &= d->changed || !a->disks[i] ? (uint8_t) ~0x04 : 0xFF;
 	}
 	return lines;
+}
+
+// What has gone to the head so far is put on the track it's over
+static void writeOut(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	if (c->writeCount && c->selected < NO_DRIVE) {
+		uint64_t const clocks = (uint64_t) c->writeCount * 16 * c->writeCell;
+		arqDiskWrite(a->disks[c->selected], c->headCylinder, c->headSide, c->writeAt, a->m.written, c->writeCount * 16u,
+			(uint32_t) (clocks * 1000000000 / ((uint32_t) amiClockHz(a) / 2)));
+	}
+	c->writeCount = 0;
 }
 
 // Which track is under the head now
@@ -91,17 +102,20 @@ static void diskSeek(struct Ami* a, bool anew) {
 	struct AmiChips* const c = &a->m.chips;
 	uint8_t const port = ciaPortB(&a->m.cia[1]), side = !(port & 4);
 	uint8_t const was = c->selected;
-	c->selected = NO_DRIVE;
+	uint8_t now = NO_DRIVE;
 	for (int i = a->drives - 1; i >= 0; i--) {
 		if (!(port >> (3 + i) & 1) && c->drive[i].motor && a->disks[i]) {
-			c->selected = (uint8_t) i;
+			now = (uint8_t) i;
 		}
 	}
-	if (c->selected == NO_DRIVE) {
-		return;
+	uint8_t const cylinder = now < NO_DRIVE ? c->drive[now].cylinder : 0;
+	bool const moved = was != now || c->headCylinder != cylinder || c->headSide != side;
+	if (moved && c->writeCount) {
+		writeOut(a);
+		c->writeAt = c->turn;
 	}
-	uint8_t const cylinder = c->drive[c->selected].cylinder;
-	if (anew || was != c->selected || c->headCylinder != cylinder || c->headSide != side) {
+	c->selected = now;
+	if (now < NO_DRIVE && (anew || moved)) {
 		c->headCylinder = cylinder;
 		c->headSide = side;
 		const struct ArqDiskTrack* const t = arqDiskTrack(a->disks[c->selected], cylinder, side);
@@ -133,6 +147,13 @@ static void drivePort(struct Ami* a, uint8_t was, uint8_t now) {
 		}
 	}
 	diskSeek(a, false);
+}
+
+void chipsDiskLeaves(struct Ami* a, int drive) {
+	if (a->m.chips.selected == drive) {
+		writeOut(a);
+		a->m.chips.selected = NO_DRIVE;
+	}
 }
 
 void chipsDiskChanged(struct Ami* a, int drive) {
@@ -169,6 +190,32 @@ static void diskCell(struct Ami* a, unsigned bit) {
 	}
 }
 
+// Paula sends the head a word after another, a bit in two microseconds or four, until there are no more
+static void diskWrite(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	if (c->writeLeft && --c->writeLeft) {
+		return;
+	}
+	if (c->writeCount == AMI_WRITTEN_MOST || !c->diskCount) {
+		writeOut(a);
+	}
+	if (c->diskCount) {
+		if (!c->writeCount) {
+			c->writeAt = c->turn;
+			c->writeCell = c->adkcon & 0x100 ? 7 : 14;
+		}
+		a->m.written[c->writeCount * 2] = (uint8_t) (c->diskWords[0] >> 8);
+		a->m.written[c->writeCount * 2 + 1] = (uint8_t) c->diskWords[0];
+		c->writeCount++;
+		c->writeLeft = (uint16_t) (16 * c->writeCell);
+		memmove(c->diskWords, c->diskWords + 1, 3 * sizeof(*c->diskWords));
+		c->diskCount--;
+	} else if (!c->diskOn) {
+		c->writing = 0;
+		diskSeek(a, true);
+	}
+}
+
 static void disksTurn(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
 	uint32_t const hz = (uint32_t) amiClockHz(a) / 2;
@@ -179,7 +226,9 @@ static void disksTurn(struct Ami* a) {
 		c->turnRest -= hz;
 		c->turn++;
 	}
-	if (c->selected < NO_DRIVE) {
+	if (c->writing) {
+		diskWrite(a);
+	} else if (c->selected < NO_DRIVE) {
 		const struct ArqDiskTrack* t = NULL;
 		while (c->diskEnds <= c->turn && c->diskEnds < ARQ_DISK_TURN) {
 			t = t ? t : arqDiskTrack(a->disks[c->selected], c->headCylinder, c->headSide);
@@ -198,32 +247,44 @@ static void disksTurn(struct Ami* a) {
 	}
 }
 
-// The disk's slot: a word to memory
+// The disk's slot: a word to memory, or from it
 static bool diskSlot(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
 	bool const writes = c->diskLength & 0x4000;
-	if (!c->diskOn || !dma(c, DMA_DISK) || (!writes && !c->diskCount)) {
+	if (!c->diskOn || !dma(c, DMA_DISK) || (writes ? c->diskCount > 2 : !c->diskCount)) {
 		return false;
 	}
 	if (!writes) {
 		store(a, c->diskPointer, c->diskWords[0]);
 		memmove(c->diskWords, c->diskWords + 1, 3 * sizeof(*c->diskWords));
 		c->diskCount--;
+	} else {
+		c->diskWords[c->diskCount++] = fetch(a, c->diskPointer);
 	}
 	c->diskPointer += 2;
 	c->diskLength--;
 	if (!(c->diskLength & 0x3FFF)) {
-		c->diskOn = c->diskCount = 0;
+		// (The last words written are still on their way to the head)
+		c->diskOn = 0;
+		c->diskCount = writes ? c->diskCount : 0;
 		raise(a, INT_DISK);
 	}
 	return true;
 }
 
-static void diskLength(struct AmiChips* c, uint16_t data) {
+static void diskLength(struct Ami* a, uint16_t data) {
+	struct AmiChips* const c = &a->m.chips;
 	// It starts on the second write with the top bit set
 	if (data & 0x8000 && c->diskLength & 0x8000 && data & 0x3FFF) {
+		if (c->writing) {
+			writeOut(a);
+			c->writing = 0;
+			diskSeek(a, true);
+		}
 		c->diskOn = 1;
 		c->diskCount = 0;
+		c->writing = data >> 14 & 1;
+		c->writeLeft = 0;
 		c->diskWaiting = c->adkcon & 0x400 && !(data & 0x4000);
 	} else if (!(data & 0x8000)) {
 		c->diskOn = 0;
@@ -1058,7 +1119,7 @@ void chipsWrite(struct Ami* a, uint32_t reg, uint16_t data) {
 	}
 	switch (reg) {
 	case 0x020: case 0x022: setHalf(&c->diskPointer, reg, data); break;
-	case 0x024: diskLength(c, data); break;
+	case 0x024: diskLength(a, data); break;
 	case 0x02A: c->longField = data >> 15; c->v = (uint16_t) ((c->v & 0xFF) | (data & 1) << 8); break;
 	case 0x02E: c->copDanger = data >> 1 & 1; break;
 	case 0x030: c->serdat = data; c->serialLeft = 10u * ((c->serper & 0x7FFFu) + 1); break;
@@ -1155,6 +1216,7 @@ void chipsPower(struct Ami* a) {
 	c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256);
 	c->diskAt.random = 1;
 	c->diskSync = 0x4489;
+	c->writeCell = 7;
 	ciaPower(&a->m.cia[0], CIA_8520);
 	ciaPower(&a->m.cia[1], CIA_8520);
 	keyboardPower(a);
@@ -1177,6 +1239,11 @@ void chipsLoaded(struct Ami* a) {
 	uint32_t const hz = (uint32_t) amiClockHz(a) / 2;
 	c->turn %= ARQ_DISK_TURN;
 	c->diskEnds %= ARQ_DISK_TURN + 1;
+	c->writing &= 1;
+	c->writeAt %= ARQ_DISK_TURN;
+	c->writeCell = c->writeCell == 14 ? 14 : 7;
+	c->writeLeft %= 16 * 14 + 1;
+	c->writeCount = c->writing && c->writeCount <= AMI_WRITTEN_MOST ? c->writeCount : 0;
 	c->turnRest %= hz;
 	c->samplePhase %= hz;
 	c->heardClocks = c->heardClocks < 0 || c->heardClocks > 255 ? 0 : c->heardClocks;
@@ -1206,6 +1273,9 @@ void chipsLoaded(struct Ami* a) {
 		a->m.cia[i].kind = CIA_8520;
 		a->m.cia[i].irq &= 1;
 	}
+	c->selected = c->selected < a->drives && a->disks[c->selected] ? c->selected : NO_DRIVE;
+	c->headCylinder = c->headCylinder > 83 ? 0 : c->headCylinder;
+	c->headSide &= 1;
 	struct ArqDiskAt const at = c->diskAt;
 	uint32_t const ends = c->diskEnds;
 	diskSeek(a, true);

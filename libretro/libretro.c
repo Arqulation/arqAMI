@@ -2,6 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "libretro.h"
+#include "disks.h"
 #include "files.h"
 #include "keys.h"
 #include "options.h"
@@ -26,10 +27,12 @@ static retro_input_state_t input_state_cb;
 static retro_log_printf_t logger;
 
 static struct Ami ami;
+enum { BLANK_SIZE = 1760 * 512 };
 static bool loaded;
 static uint32_t shown[AMI_WIDTH * AMI_HEIGHT];   // the picture with the keyboard over it
 
 #define DISK_EXTENSIONS "adf|ipf"
+#define GAME_FILES DISK_EXTENSIONS "|m3u"
 
 // --- The options
 
@@ -324,7 +327,7 @@ void retro_get_system_info(struct retro_system_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->library_name = "arqAMI";
 	info->library_version = "0.1";
-	info->valid_extensions = DISK_EXTENSIONS;
+	info->valid_extensions = GAME_FILES;
 	info->need_fullpath = false;
 	info->block_extract = false;
 }
@@ -351,6 +354,7 @@ void retro_run(void) {
 	}
 	readInput();
 	amiRunFrame(&ami);
+	disksFrame(ami.m.chips.drive[0].motor);
 	audio_batch_cb(ami.samples, (size_t) ami.soundFrames);
 	if (oskOpen()) {
 		drawKeyboard();
@@ -409,33 +413,46 @@ static bool findRom(void) {
 
 // --- Loading
 
-// The game, from memory, a file or the first disk in an archive
-static uint8_t* readGame(const struct retro_game_info* game, size_t* size) {
-	if (game->path && path_is_compressed_file(game->path) && !strchr(game->path, '#')) {
-		struct string_list* const games = file_archive_get_file_list(game->path, DISK_EXTENSIONS);
-		void* data = NULL;
-		int64_t length = 0;
-		if (games && games->size) {
-			char inner[4096 + 256];
-			snprintf(inner, sizeof(inner), "%s#%s", game->path, games->elems[0].data);
-			if (!file_archive_compressed_read(inner, &data, NULL, &length) || length <= 0) {
-				free(data);
-				data = NULL;
-			}
-		}
-		string_list_free(games);
-		*size = data ? (size_t) length : 0;
-		return data;
+static void putDisk(struct ArqDisk* disk, unsigned side) {
+	(void) side;
+	amiInsert(&ami, 0, disk);
+}
+
+// An empty disk as AmigaDOS formats it: 1760 blocks of 512 bytes, the root and the map of the free ones in the middle
+static const uint8_t* blankDisk(void) {
+	static uint8_t disk[BLANK_SIZE];
+	uint8_t* const root = disk + 880 * 512;
+	uint8_t* const map = disk + 881 * 512;
+	memcpy(disk, "DOS", 4);
+	memset(map, 0xFF, 512);
+	#define PUT(p, v) do { uint32_t const n = v; (p)[0] = (uint8_t) (n >> 24); (p)[1] = (uint8_t) (n >> 16); (p)[2] = (uint8_t) (n >> 8); (p)[3] = (uint8_t) n; } while (0)
+	memset(root, 0, 512);
+	PUT(root, 2);
+	PUT(root + 12, 72);
+	PUT(root + 312, ~0u);
+	PUT(root + 316, 881);
+	memcpy(root + 432, "\4Save", 5);
+	PUT(root + 508, 1);
+	// A bit for each block from the third, 1 when it's free
+	PUT(map, 0);
+	for (unsigned n = 880; n < 882; n++) {
+		unsigned const bit = n - 2;
+		map[4 + bit / 32 * 4 + 3 - bit % 32 / 8] &= (uint8_t) ~(1u << (bit % 8));
 	}
-	if (game->data && game->size) {
-		uint8_t* const copy = malloc(game->size);
-		if (copy) {
-			memcpy(copy, game->data, game->size);
-			*size = game->size;
-		}
-		return copy;
+	for (unsigned bit = 1758; bit < 508 * 8; bit++) {
+		map[4 + bit / 32 * 4 + 3 - bit % 32 / 8] &= (uint8_t) ~(1u << (bit % 8));
 	}
-	return game->path ? arqReadFile(game->path, size) : NULL;
+	// Each block's longs, its checksum with them, add up to 0
+	for (int b = 0; b < 2; b++) {
+		uint8_t* const block = b ? map : root;
+		uint32_t sum = 0;
+		for (int i = 0; i < 512; i += 4) {
+			sum += (uint32_t) block[i] << 24 | (uint32_t) block[i + 1] << 16 | (uint32_t) block[i + 2] << 8 | block[i + 3];
+		}
+		PUT(block + (b ? 0 : 20), 0 - sum);
+	}
+	#undef PUT
+	return disk;
 }
 
 bool retro_load_game(const struct retro_game_info* game) {
@@ -450,23 +467,19 @@ bool retro_load_game(const struct retro_game_info* game) {
 		arqLoadError(environ_cb, logger, "arqAMI", "the %s's Kickstart 1.3 (kick34005.A500) isn't in the system folder", amiModels[ami.model].name);
 		return false;
 	}
-	struct ArqDisk* disk = NULL;
 	if (game) {
-		size_t size = 0;
-		uint8_t* const data = readGame(game, &size);
-		bool const read = data != NULL;
-		disk = read ? arqDiskOpen(data, size) : NULL;
-		free(data);
+		struct DisksGame const how = { .extensions = DISK_EXTENSIONS, .cylinders = ARQ_DISK_CYLINDERS, .heads = 2, .insert = putDisk,
+			.blank = blankDisk(), .blankSize = BLANK_SIZE };
 		// (An .ipf that doesn't name its machine might be the Amiga's)
-		enum ArqDiskKind const kind = disk ? arqDiskKind(disk) : ARQ_DISK_SECTORS;
-		unsigned const machines = disk ? arqDiskPlatforms(disk) : 0;
+		bool const read = disksOpen(environ_cb, logger, game, &how) && ami.disks[0];
+		enum ArqDiskKind const kind = read ? arqDiskKind(ami.disks[0]) : ARQ_DISK_SECTORS;
+		unsigned const machines = read ? arqDiskPlatforms(ami.disks[0]) : 0;
 		if ((kind != ARQ_DISK_ADF && kind != ARQ_DISK_IPF) || (machines && !(machines & 1u << ARQ_DISK_AMIGA))) {
-			arqDiskClose(disk);
-			arqLoadError(environ_cb, logger, "arqAMI", read ? "this isn't an Amiga disk it can read" : "the game couldn't be read");
+			disksClose();
+			arqLoadError(environ_cb, logger, "arqAMI", "this isn't an Amiga disk it can read");
 			return false;
 		}
 	}
-	amiInsert(&ami, 0, disk);
 	amiPower(&ami);
 	loaded = true;
 	readOptions();
@@ -481,9 +494,7 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 }
 
 void retro_unload_game(void) {
-	for (int i = 0; i < AMI_DRIVES; i++) {
-		amiInsert(&ami, i, NULL);
-	}
+	disksClose();
 	loaded = false;
 }
 
@@ -499,18 +510,20 @@ void retro_reset(void) {
 	}
 }
 
-size_t retro_serialize_size(void) { return loaded ? amiStateSize(&ami) + OSK_STATE_SIZE : 0; }
+size_t retro_serialize_size(void) { return loaded ? amiStateSize(&ami) + OSK_STATE_SIZE + disksStateSize() : 0; }
 
 bool retro_serialize(void* data, size_t size) {
 	if (!loaded || size < retro_serialize_size() || !amiSaveState(&ami, data)) {
 		return false;
 	}
 	oskSave((uint8_t*) data + amiStateSize(&ami));
-	return true;
+	return disksSave((uint8_t*) data + amiStateSize(&ami) + OSK_STATE_SIZE);
 }
 
 bool retro_unserialize(const void* data, size_t size) {
-	if (!loaded || size < retro_serialize_size() || !amiLoadState(&ami, data, amiStateSize(&ami))) {
+	// (The disks first: the machine's part has a place on the one that's in)
+	if (!loaded || size < retro_serialize_size() ||
+		!disksLoad((const uint8_t*) data + amiStateSize(&ami) + OSK_STATE_SIZE, disksStateSize()) || !amiLoadState(&ami, data, amiStateSize(&ami))) {
 		return false;
 	}
 	oskLoad((const uint8_t*) data + amiStateSize(&ami), OSK_STATE_SIZE);

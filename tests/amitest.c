@@ -6,6 +6,7 @@
 // background colour, a frame's length, and save states, good and spoilt.
 #include "ami/ami.h"
 
+#include <stddef.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -100,6 +101,74 @@ static void input(void) {
 	ami.input.lines[0] = 0;
 }
 
+static void frames(int n) {
+	for (int i = 0; i < n; i++) {
+		amiRunFrame(&ami);
+	}
+}
+
+static void diskDma(uint32_t at, uint16_t length) {
+	amiWrite(&ami, 0xDFF020, (uint16_t) (at >> 16), 1, 1);
+	amiWrite(&ami, 0xDFF022, (uint16_t) at, 1, 1);
+	amiWrite(&ami, 0xDFF09C, 2, 1, 1);
+	amiWrite(&ami, 0xDFF024, length, 1, 1);
+	amiWrite(&ami, 0xDFF024, length, 1, 1);
+}
+
+// Writes words after a sync mark on a track, and reads them back
+static void disk(void) {
+	enum { WORDS = 3000, FROM = 0x10000, TO = 0x20000 };
+	uint8_t* const image = calloc(1, 901120);
+	amiPower(&ami);
+	struct ArqDisk* const made = arqDiskOpen(image, 901120);
+	amiInsert(&ami, 0, made);
+	free(image);
+	frames(2);
+	amiWrite(&ami, 0xBFD300, 0xFF00, 1, 0);   // (port B's pins are outputs)
+	amiWrite(&ami, 0xBFD100, 0xFF00, 1, 0);
+	amiWrite(&ami, 0xBFD100, 0x7F00, 1, 0);   // the motor on
+	amiWrite(&ami, 0xBFD100, 0x7700, 1, 0);   // for drive 0, its head on side 0
+	frames(40);
+	check("the drive is ready", amiRead(&ami, 0xBFE000, 0, 1) & 0x20, 0);
+	check("and the disk isn't protected", amiRead(&ami, 0xBFE000, 0, 1) & 8, 8);
+	for (int i = 0; i < WORDS; i++) {
+		amiWrite(&ami, FROM + 2 * (uint32_t) i, i < 20 ? 0xAAAA : i < 22 ? 0x4489 : (uint16_t) (0x2A2A ^ (i & 0xFF) << 6), 1, 1);
+	}
+	amiWrite(&ami, 0xDFF096, 0x8210, 1, 1);
+	amiWrite(&ami, 0xDFF09E, 0x7FFF, 1, 1);
+	amiWrite(&ami, 0xDFF09E, 0x9500, 1, 1);   // MFM, by the sync word, 2 microseconds
+	amiWrite(&ami, 0xDFF07E, 0x4489, 1, 1);
+	size_t const size = amiStateSize(&ami);
+	uint8_t* const state = malloc(size);
+	diskDma(FROM, 0xC000 | WORDS);
+	frames(1);
+	// (A state in the middle of it)
+	amiSaveState(&ami, state);
+	check("a state while it writes", amiLoadState(&ami, state, size), 1);
+	frames(8);
+	check("the words are written", amiRead(&ami, 0xDFF01E, 1, 1) & 2, 2);
+	check("on the disk", arqDiskChanged(made), 1);
+	amiWrite(&ami, 0xDFF024, 0x4000, 1, 1);
+	// The old track has marks of its own, so what comes after each is looked at
+	int best = 0;
+	for (int t = 0; t < 12 && best < WORDS - 22; t++) {
+		frames(1);
+		diskDma(TO, 0x8000 | WORDS);
+		frames(18);
+		int same = 0, from = amiRead(&ami, TO, 1, 1) == 0x4489;
+		while (same < WORDS - 22 && amiRead(&ami, TO + 2 * (uint32_t) (from + same), 1, 1) == amiRead(&ami, FROM + 2 * (uint32_t) (22 + same), 1, 1)) {
+			same++;
+		}
+		best = same > best ? same : best;
+	}
+	check("and read back the same", best, WORDS - 22);
+	amiInsert(&ami, 0, NULL);
+	arqDiskClose(made);
+	frames(2);
+	check("no disk, and it says it was changed", amiRead(&ami, 0xBFE000, 0, 1) & 4, 0);
+	free(state);
+}
+
 int main(void) {
 	static uint8_t rom[AMI_ROM_SIZE / 2];
 	static const uint16_t program[] = {
@@ -153,13 +222,14 @@ int main(void) {
 		memcpy(again, state, size);
 		for (int n = 0; n < 8; n++) {
 			seed = seed * 1103515245 + 12345;
-			again[16 + (seed >> 8) % sizeof(ami.m)] = (uint8_t) (seed >> 20);
+			again[16 + (seed >> 8) % offsetof(struct AmiState, written)] = (uint8_t) (seed >> 20);
 		}
 		if (amiLoadState(&ami, again, size)) {
 			amiRunFrame(&ami);
 		}
 	}
 	input();
+	disk();
 	free(state);
 	free(again);
 	free(third);

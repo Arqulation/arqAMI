@@ -19,10 +19,10 @@ every game of its kind starts and answers input.
 - [x] Kickstart 1.3 to its insert-disk screen
 - [ ] The chips' timing against tests with pictures from real machines (CIA, Agnus, Denise and Paula)
 - [ ] Speed: only what changes worked out for each colour clock
-- [ ] Writing to disks
-- [ ] Four drives: stepping, motor, index, ready and disk-change lines; what's written kept beside the saves
-- [ ] Joystick, mouse, two-button and CD32 pads, keyboard, the on-screen keyboard (arqZ80's, shared)
-- [ ] Disk swapping and playlists (arqMSX's, shared)
+- [x] Writing to disks, what's written kept beside the saves
+- [ ] Four drives (one works: stepping, motor, index, ready and disk-change lines)
+- [x] Joysticks, mouse, keyboard, the on-screen keyboard (arqZ80's, shared)
+- [x] Disk swapping and playlists (arqMSX's, shared)
 - [ ] The machine a game needs, by a table of hashes
 
 ## 2. The A500+, A600 and A1200
