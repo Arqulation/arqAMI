@@ -85,6 +85,7 @@ struct AmiChips {
 
 	struct AmiDrive drive[4];
 	uint8_t selected;                // the drive that's reading, or 4
+	uint8_t headCylinder, headSide;  // where its head was put
 	uint64_t ciaCheck, ciaAt;        // when the CIAs need looking at, and the E cycles they've run
 };
 

@@ -7,6 +7,7 @@
 // and of the memory, and the 68000's PC. In the environment:
 //   NTSC=1      a 60 Hz machine
 //   FRAMES=1    a line a frame: its number, its picture's CRC-32 and the PC
+//   DUMP=file  the chip memory and then the slow, at the end
 //   STATES=1    saves and loads a state every 10 frames, through a machine filled with other bytes
 #include "ami/ami.h"
 
@@ -94,6 +95,12 @@ int main(int argc, char** argv) {
 		if (eachFrame) {
 			printf("%d %08lx %06x\n", frame, last, (unsigned) amiCpuPc());
 		}
+	}
+	FILE* const dump = getenv("DUMP") ? fopen(getenv("DUMP"), "wb") : NULL;
+	if (dump) {
+		fwrite(ami.chip, 1, amiModels[ami.model].chipSize, dump);
+		fwrite(ami.slow, 1, amiModels[ami.model].slowSize, dump);
+		fclose(dump);
 	}
 	uLong const memory = crc32(crc32(crc32(0, NULL, 0), ami.chip, amiModels[ami.model].chipSize), ami.slow, amiModels[ami.model].slowSize);
 	printf("picture %08lx all %08lx memory %08lx pc %06x\n", last, pictures, memory, (unsigned) amiCpuPc());

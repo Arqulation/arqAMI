@@ -85,17 +85,24 @@ static uint8_t driveLines(const struct Ami* a) {
 }
 
 // Which track is under the head now
-static void diskSeek(struct Ami* a) {
+static void diskSeek(struct Ami* a, bool anew) {
 	struct AmiChips* const c = &a->m.chips;
-	uint8_t const port = ciaPortB(&a->m.cia[1]);
+	uint8_t const port = ciaPortB(&a->m.cia[1]), side = !(port & 4);
+	uint8_t const was = c->selected;
 	c->selected = NO_DRIVE;
 	for (int i = a->drives - 1; i >= 0; i--) {
 		if (!(port >> (3 + i) & 1) && c->drive[i].motor && a->disks[i]) {
 			c->selected = (uint8_t) i;
 		}
 	}
-	if (c->selected < NO_DRIVE) {
-		const struct ArqDiskTrack* const t = arqDiskTrack(a->disks[c->selected], c->drive[c->selected].cylinder, !(port & 4));
+	if (c->selected == NO_DRIVE) {
+		return;
+	}
+	uint8_t const cylinder = c->drive[c->selected].cylinder;
+	if (anew || was != c->selected || c->headCylinder != cylinder || c->headSide != side) {
+		c->headCylinder = cylinder;
+		c->headSide = side;
+		const struct ArqDiskTrack* const t = arqDiskTrack(a->disks[c->selected], cylinder, side);
 		uint32_t const random = c->diskAt.random | 1;
 		arqDiskSeek(t, &c->diskAt, c->turn);
 		c->diskAt.random = random;
@@ -123,12 +130,12 @@ static void drivePort(struct Ami* a, uint8_t was, uint8_t now) {
 			d->changed = !a->disks[i];
 		}
 	}
-	diskSeek(a);
+	diskSeek(a, false);
 }
 
 void chipsDiskChanged(struct Ami* a, int drive) {
 	a->m.chips.drive[drive].changed = 1;
-	diskSeek(a);
+	diskSeek(a, true);
 }
 
 // A cell has gone past the head
@@ -172,19 +179,16 @@ static void disksTurn(struct Ami* a) {
 	}
 	if (c->selected < NO_DRIVE) {
 		const struct ArqDiskTrack* t = NULL;
-		while (c->diskEnds <= c->turn) {
-			t = t ? t : arqDiskTrack(a->disks[c->selected], c->drive[c->selected].cylinder, !(ciaPortB(&a->m.cia[1]) & 4));
+		while (c->diskEnds <= c->turn && c->diskEnds < ARQ_DISK_TURN) {
+			t = t ? t : arqDiskTrack(a->disks[c->selected], c->headCylinder, c->headSide);
 			unsigned const bit = arqDiskNext(t, &c->diskAt, &c->diskEnds);
 			diskCell(a, bit);
-			if (c->diskEnds >= ARQ_DISK_TURN) {
-				break;
-			}
 		}
 	}
 	if (c->turn >= ARQ_DISK_TURN) {
 		c->turn -= ARQ_DISK_TURN;
 		if (c->selected < NO_DRIVE) {
-			diskSeek(a);
+			c->diskEnds = 0;   // the last cell's end is the first one's start
 			ciasRun(a);
 			ciaFlag(&a->m.cia[1]);
 			levels(a);
@@ -1100,7 +1104,7 @@ void chipsReset(struct Ami* a) {
 	for (int i = 0; i < 4; i++) {
 		c->drive[i].motor = 0;
 	}
-	diskSeek(a);
+	diskSeek(a, false);
 	ciasNext(a);
 	levels(a);
 }
@@ -1131,6 +1135,7 @@ void chipsLoaded(struct Ami* a) {
 	c->diskCount = c->diskCount > 4 ? 0 : c->diskCount;
 	uint32_t const hz = (uint32_t) amiClockHz(a) / 2;
 	c->turn %= ARQ_DISK_TURN;
+	c->diskEnds %= ARQ_DISK_TURN + 1;
 	c->turnRest %= hz;
 	c->samplePhase %= hz;
 	c->heardClocks = c->heardClocks < 0 || c->heardClocks > 255 ? 0 : c->heardClocks;
@@ -1162,10 +1167,15 @@ void chipsLoaded(struct Ami* a) {
 	}
 	struct ArqDiskAt const at = c->diskAt;
 	uint32_t const ends = c->diskEnds;
-	diskSeek(a);
+	diskSeek(a, true);
 	if (c->selected < NO_DRIVE) {
-		if (at.cell == c->diskAt.cell && at.zone == c->diskAt.zone && ends == c->diskEnds) {
-			c->diskAt.random = at.random ? at.random : 1;   // (seeking uses one up)
+		const struct ArqDiskTrack* const t = arqDiskTrack(a->disks[c->selected], c->headCylinder, c->headSide);
+		struct ArqDiskAt was = at;
+		arqDiskLoaded(t, &was);
+		uint32_t const start = arqDiskTime(t, was.zone, was.cell);
+		if (was.cell == at.cell && was.zone == at.zone && ends % ARQ_DISK_TURN == start) {
+			c->diskAt = was;
+			c->diskEnds = ends;
 		}
 	}
 	ciasNext(a);
