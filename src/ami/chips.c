@@ -567,38 +567,223 @@ static uint32_t* pictureLine(struct Ami* a, uint32_t line) {
 	return line >= first && y < AMI_HEIGHT ? a->picture + y * AMI_WIDTH : NULL;
 }
 
-static void denise(struct Ami* a) {
-	struct AmiChips* const c = &a->m.chips;
-	if (c->planesTrip && !--c->planesTrip) {
-		memcpy(c->planesHeld, c->planesOnWay, sizeof(c->planesHeld));
-		c->planesNew = 3, c->planesSeen = 1;
-	}
-	bool const wrapped = c->h < WRAP_CLOCK;
-	uint32_t const h = wrapped ? c->h + AMI_LINE_CLOCKS : c->h;
-	uint32_t* line = NULL;
-	uint32_t const x = (h - FIRST_CLOCK) * 4;
-	if (h >= FIRST_CLOCK && x < AMI_WIDTH) {
-		line = c->v || !wrapped ? pictureLine(a, wrapped ? c->v - 1u : c->v) : NULL;
-	}
-	if (c->h == WRAP_CLOCK) {
-		c->planesSeen = 0;
-		c->held = c->color[0];   // (the window stays as it is: with its stop never reached, it's open on the next line)
-		for (int i = 0; i < 8; i++) {
-			c->sprite[i].left = 0;
+// A byte's bits, one to a byte, the first on the screen lowest; and the colour each value of two playfields has, with
+// the first in front and with the second
+static uint64_t spread[256];
+static uint8_t playfields[2][64];
+
+static void tables(void) {
+	for (unsigned i = 0; i < 256; i++) {
+		spread[i] = 0;
+		for (unsigned b = 0; b < 8; b++) {
+			spread[i] |= (uint64_t) (i >> (7 - b) & 1) << (8 * b);
 		}
 	}
-	// Denise's own counter goes on from $1C7 to 2, one dot into Agnus's line
-	dot(c, c->h ? 2u * c->h + 1 : 0x1C7, line ? line + x : NULL);
-	dot(c, 2u * c->h + 2, line ? line + x + 2 : NULL);
-	if (line && !(c->con0 & 4)) {
-		memcpy(line + AMI_WIDTH + x, line + x, 4 * sizeof(*line));
+	for (unsigned i = 0; i < 64; i++) {
+		unsigned const one = (i & 1) | (i >> 1 & 2) | (i >> 2 & 4), two = (i >> 1 & 1) | (i >> 2 & 2) | (i >> 3 & 4);
+		playfields[0][i] = (uint8_t) (one || !two ? one : 8 + two);
+		playfields[1][i] = (uint8_t) (two ? 8 + two : one);
+	}
+}
+
+static void paletteSet(struct Ami* a, unsigned n) {
+	uint16_t const color = a->m.chips.color[n];
+	a->palette[n] = rgb(color);
+	a->palette[32 + n] = rgb(color >> 1 & 0x777);
+}
+
+// Dots with no sprite in them, up to 16 (8 in high resolution) unless nothing's left of the bitplanes
+static void plain(struct Ami* a, unsigned dots, uint32_t* out) {
+	struct AmiChips* const c = &a->m.chips;
+	bool const high = c->con0 & 0x8000;
+	unsigned const count = c->con0 >> 12 & 7, planes = count < 6 ? count : 6, mask = c->clxcon >> 6 & 0x3F;
+	bool const hold = (c->con0 & 0xC00) == 0x800 && count >= 5;
+	uint64_t bits[2] = { 0, 0 };
+	unsigned const step = high ? 2 * dots : dots;
+	for (unsigned p = 0; p < 6; p++) {
+		uint16_t const v = c->shift[p];
+		if (v) {
+			if (p < planes) {
+				bits[0] |= spread[v >> 8] << p;
+				bits[1] |= spread[v & 0xFF] << p;
+			}
+			c->shift[p] = (uint16_t) (step < 16 ? v << step : 0);
+		}
+	}
+	if (!c->windowOn || !(bits[0] | bits[1])) {
+		if (c->windowOn && !(c->clxcon & mask)) {
+			c->clxdat |= 1;
+		}
+		c->held = hold ? c->color[0] : c->held;
+		for (unsigned i = 0; out && i < 2 * dots; i++) {
+			out[i] = a->palette[0];
+		}
+		return;
+	}
+	uint8_t at[16];
+	memcpy(at, bits, sizeof(at));
+#if __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
+	for (unsigned i = 0; i < 16; i++) {
+		at[i] = (uint8_t) (bits[i >> 3] >> (8 * (i & 7)));
+	}
+#endif
+	if (!(c->clxdat & 1)) {
+		for (unsigned i = 0; i < dots; i++) {
+			unsigned const seen = high ? at[2 * i] | at[2 * i + 1] : at[i];
+			c->clxdat |= !((seen ^ c->clxcon) & mask);
+		}
+	}
+	if (hold) {
+		for (unsigned i = 0; i < step; i++) {
+			unsigned const v = at[i] & 15;
+			switch (at[i] >> 4) {
+			case 0: c->held = c->color[v]; break;
+			case 1: c->held = (uint16_t) ((c->held & 0xFF0) | v); break;
+			case 2: c->held = (uint16_t) ((c->held & 0x0FF) | v << 8); break;
+			default: c->held = (uint16_t) ((c->held & 0xF0F) | v << 4);
+			}
+			if (out && high) {
+				out[i] = rgb(c->held);
+			} else if (out) {
+				out[2 * i] = out[2 * i + 1] = rgb(c->held);
+			}
+		}
+		return;
+	}
+	if (!out) {
+		return;
+	}
+	if (c->con0 & 0x400) {
+		const uint8_t* const front = playfields[c->con2 >> 6 & 1];
+		for (unsigned i = 0; i < step; i++) {
+			at[i] = front[at[i]];
+		}
+	}
+	if (high) {
+		for (unsigned i = 0; i < step; i++) {
+			out[i] = a->palette[at[i]];
+		}
+	} else {
+		for (unsigned i = 0; i < step; i++) {
+			out[2 * i] = out[2 * i + 1] = a->palette[at[i]];
+		}
+	}
+}
+
+static uint32_t sooner(uint32_t most, uint32_t x, uint32_t event) { return event > x && event - x < most ? event - x : most; }
+
+// Dots in a row, from Denise's count x, with nothing written to it meanwhile
+static void dots(struct Ami* a, uint32_t x, uint32_t n, uint32_t* out) {
+	struct AmiChips* const c = &a->m.chips;
+	uint32_t const open = c->windowStart & 0xFFu, close = 0x100u | (c->windowStop & 0xFFu);
+	bool const high = c->con0 & 0x8000;
+	while (n) {
+		// Where sprites are, one at a time
+		bool sprites = false;
+		uint32_t most = n;
+		for (int i = 0; i < 8; i++) {
+			const struct AmiSprite* const s = &c->sprite[i];
+			uint32_t const at = (uint32_t) ((s->pos & 0xFF) << 1 | (s->ctl & 1));
+			sprites |= s->left || (s->armed && at == x);
+			most = s->armed ? sooner(most, x, at) : most;
+		}
+		if (sprites) {
+			dot(c, x, out);
+			x++, n--;
+			out = out ? out + 2 : NULL;
+			continue;
+		}
+		// The rest up to the next sprite, in runs between what changes them
+		n -= most;
+		while (most) {
+			c->windowOn = x == open ? 1 : c->windowOn;
+			c->windowOn = x == close ? 0 : c->windowOn;
+			unsigned const late = high ? 7 : 15;
+			uint32_t run = sooner(sooner(most, x, open), x, close);
+			if (c->planesNew) {
+				unsigned const at = x - 1, one = (c->con1 - at) & late, two = ((c->con1 >> 4) - at) & late;
+				if (c->planesNew & 1 && !one) {
+					c->shift[0] = c->planesHeld[0], c->shift[2] = c->planesHeld[2], c->shift[4] = c->planesHeld[4];
+					c->planesNew &= 2;
+				}
+				if (c->planesNew & 2 && !two) {
+					c->shift[1] = c->planesHeld[1], c->shift[3] = c->planesHeld[3], c->shift[5] = c->planesHeld[5];
+					c->planesNew &= 1;
+				}
+				run = c->planesNew & 1 && one < run ? one : run;
+				run = c->planesNew & 2 && two < run ? two : run;
+			}
+			if (run > late + 1u && c->shift[0] | c->shift[1] | c->shift[2] | c->shift[3] | c->shift[4] | c->shift[5]) {
+				run = late + 1;
+			}
+			plain(a, run, out);
+			x += run, most -= run;
+			out = out ? out + 2 * run : NULL;
+		}
+	}
+}
+
+// Draws what the beam has gone by since the last time. That's put off until something Denise goes by is about to
+// change, so it can be done in long runs; a line's end is the longest it waits
+static void denise(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	uint32_t h = c->drawn, end = c->drawTo;
+	c->drawn = c->drawTo;
+	while (h < end) {
+		uint32_t n = end - h;
+		if (c->planesTrip == 1) {
+			c->planesTrip = 0;
+			memcpy(c->planesHeld, c->planesOnWay, sizeof(c->planesHeld));
+			c->planesNew = 3, c->planesSeen = 1;
+		}
+		if (c->planesTrip && n > c->planesTrip - 1u) {
+			n = c->planesTrip - 1u;
+		}
+		bool const wrapped = h < WRAP_CLOCK;
+		uint32_t const stop = !h ? 1 : wrapped ? WRAP_CLOCK : h < FIRST_CLOCK ? FIRST_CLOCK : AMI_LINE_CLOCKS;
+		n = n < stop - h ? n : stop - h;
+		c->planesTrip = (uint8_t) (c->planesTrip ? c->planesTrip - n : 0);
+		if (h == WRAP_CLOCK) {
+			c->planesSeen = 0;
+			c->held = c->color[0];   // (the window stays as it is: with its stop never reached, it's open on the next line)
+			for (int i = 0; i < 8; i++) {
+				c->sprite[i].left = 0;
+			}
+		}
+		uint32_t* line = NULL;
+		if (wrapped || h >= FIRST_CLOCK) {
+			line = c->v || !wrapped ? pictureLine(a, wrapped ? c->v - 1u : c->v) : NULL;
+			line = line ? line + (h + (wrapped ? AMI_LINE_CLOCKS : 0) - FIRST_CLOCK) * 4 : NULL;
+		}
+		// Denise's own counter goes on from $1C7 to 2, one dot into Agnus's line
+		if (h) {
+			dots(a, 2 * h + 1, 2 * n, line);
+		} else {
+			dots(a, 0x1C7, 1, line);
+			dots(a, 2, 1, line ? line + 2 : NULL);
+		}
+		if (line && !(c->con0 & 4)) {
+			memcpy(line + AMI_WIDTH, line, 4 * n * sizeof(*line));
+		}
+		h += n;
+	}
+}
+
+void chipsDraw(struct Ami* a) { denise(a); }
+
+static void deniseStart(struct Ami* a) {
+	tables();
+	for (unsigned i = 0; i < 32; i++) {
+		paletteSet(a, i);
 	}
 }
 
 // --- Bitplanes and sprites
 
 // Writing the first plane's word has Denise take all of them at once, so what's fetched next can't change them
-static void planesFetched(struct AmiChips* c) {
+static void planesFetched(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	denise(a);
 	memcpy(c->planesHeld, c->planes, sizeof(c->planesHeld));
 	c->planesNew = 3, c->planesSeen = 1;
 }
@@ -646,6 +831,7 @@ static bool planeSlot(struct Ami* a, uint16_t h) {
 		*p += (uint32_t) (int32_t) c->planeModulo[!(plane & 1)];
 	}
 	if (plane == 1) {
+		denise(a);
 		memcpy(c->planesOnWay, c->planes, sizeof(c->planesOnWay));
 		c->planesTrip = SLOTS_AHEAD + 1;
 	}
@@ -673,7 +859,9 @@ static void spriteLines(struct AmiChips* c, struct AmiSprite* s) {
 	}
 }
 
-static void spriteWrite(struct AmiChips* c, struct AmiSprite* s, unsigned reg, uint16_t data) {
+static void spriteWrite(struct Ami* a, struct AmiSprite* s, unsigned reg, uint16_t data) {
+	struct AmiChips* const c = &a->m.chips;
+	denise(a);
 	switch (reg) {
 	case 0: s->pos = data; spriteLines(c, s); break;
 	case 1: s->ctl = data; s->armed = 0; spriteLines(c, s); break;
@@ -697,7 +885,7 @@ static bool spriteSlot(struct Ami* a, uint16_t h) {
 	}
 	uint16_t const data = fetch(a, s->pointer);
 	s->pointer += 2;
-	spriteWrite(c, s, position ? second : second ? 3 : 2, data);
+	spriteWrite(a, s, position ? second : second ? 3 : 2, data);
 	return true;
 }
 
@@ -997,7 +1185,8 @@ static bool blitSlot(struct Ami* a, bool taken) {
 
 static void lineStart(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
-	c->h = 0;
+	denise(a);
+	c->h = c->drawn = c->drawTo = 0;
 	ciasRun(a);
 	ciaTod(&a->m.cia[1]);
 	if (++c->v >= c->fieldLines + 256u) {
@@ -1033,7 +1222,7 @@ static bool clockRun(struct Ami* a, bool cpu) {
 	if (c->clock >= c->ciaCheck) {
 		ciasRun(a);
 	}
-	denise(a);
+	c->drawTo = c->h + 1;
 	bool taken = false;
 	uint16_t const h = (uint16_t) ((c->h + SLOTS_AHEAD) % AMI_LINE_CLOCKS);
 	if (!h) {
@@ -1148,6 +1337,7 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	case 0x00A: return portCount(a, 0);
 	case 0x00C: return portCount(a, 1);
 	case 0x00E: {
+		denise(a);
 		uint16_t const v = c->clxdat;
 		c->clxdat = 0;
 		return v | 0x8000;
@@ -1180,12 +1370,17 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	struct AmiBlitter* const b = &c->blit;
 	if (reg >= 0x180) {
 		if (reg < 0x1C0) {
-			c->color[(reg - 0x180) >> 1] = data & 0xFFF;
+			unsigned const n = (reg - 0x180) >> 1;
+			if (c->color[n] != (data & 0xFFF)) {
+				denise(a);
+				c->color[n] = data & 0xFFF;
+				paletteSet(a, n);
+			}
 		}
 		return;
 	}
 	if (reg >= 0x140) {
-		spriteWrite(c, &c->sprite[(reg - 0x140) >> 3], reg >> 1 & 3, data);
+		spriteWrite(a, &c->sprite[(reg - 0x140) >> 3], reg >> 1 & 3, data);
 		return;
 	}
 	if (reg >= 0x120) {
@@ -1197,7 +1392,7 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 			c->planes[(reg - 0x110) >> 1] = data;
 		}
 		if (reg == 0x110) {
-			planesFetched(c);
+			planesFetched(a);
 		}
 		return;
 	}
@@ -1253,18 +1448,18 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	case 0x084: case 0x086: setHalf(&c->copStart[1], reg, data); break;
 	case 0x088: copperJump(c, 0); break;
 	case 0x08A: copperJump(c, 1); break;
-	case 0x08E: c->windowStart = data; windowLines(c); break;
-	case 0x090: c->windowStop = data; windowLines(c); break;
+	case 0x08E: denise(a); c->windowStart = data; windowLines(c); break;
+	case 0x090: denise(a); c->windowStop = data; windowLines(c); break;
 	case 0x092: c->fetchStart = data & 0xFC; break;
 	case 0x094: c->fetchStop = data & 0xFC; break;
 	case 0x096: c->dmacon = setClear(c->dmacon, data, 0x7FF); break;
-	case 0x098: c->clxcon = data; break;
+	case 0x098: denise(a); c->clxcon = data; break;
 	case 0x09A: c->intena = setClear(c->intena, data, 0x7FFF); levels(a, slot); break;
 	case 0x09C: c->intreq = setClear(c->intreq, data, 0x3FFF); levels(a, slot); break;
 	case 0x09E: c->adkcon = setClear(c->adkcon, data, 0x7FFF); break;
-	case 0x100: c->con0 = data; break;
-	case 0x102: c->con1 = data; break;
-	case 0x104: c->con2 = data; break;
+	case 0x100: denise(a); c->con0 = data; break;
+	case 0x102: denise(a); c->con1 = data; break;
+	case 0x104: denise(a); c->con2 = data; break;
 	case 0x108: c->planeModulo[0] = (int16_t) (data & 0xFFFE); break;
 	case 0x10A: c->planeModulo[1] = (int16_t) (data & 0xFFFE); break;
 	}
@@ -1306,6 +1501,7 @@ void ciasWrite(struct Ami* a, int which, unsigned reg, uint8_t data) {
 
 void chipsReset(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
+	denise(a);
 	c->dmacon = c->intena = c->intreq = c->adkcon = 0;
 	c->con0 = 0;
 	c->copState = COP_OFF;
@@ -1325,6 +1521,7 @@ void chipsReset(struct Ami* a) {
 void chipsPower(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
 	memset(c, 0, sizeof(*c));
+	deniseStart(a);
 	c->longField = 1;
 	c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256);
 	c->diskAt.random = 1;
@@ -1357,6 +1554,7 @@ void chipsLoaded(struct Ami* a) {
 	uint32_t const hz = (uint32_t) amiClockHz(a) / 2;
 	c->turn %= ARQ_DISK_TURN;
 	c->diskEnds %= ARQ_DISK_TURN + 1;
+	deniseStart(a);
 	c->writing &= 1;
 	c->writeAt %= ARQ_DISK_TURN;
 	c->writeCell = c->writeCell == 14 ? 14 : 7;
@@ -1384,6 +1582,7 @@ void chipsLoaded(struct Ami* a) {
 		c->sound[i].wait = c->sound[i].wait > 65536 ? 65536 : c->sound[i].wait;
 		c->sound[i].state = c->sound[i].state > SOUND_LOW ? SOUND_OFF : c->sound[i].state;
 	}
+	c->drawn = c->drawTo = c->h;
 	for (int i = 0; i < 8; i++) {
 		c->sprite[i].left = c->sprite[i].left > 16 ? 0 : c->sprite[i].left;
 	}

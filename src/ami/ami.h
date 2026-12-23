@@ -72,6 +72,7 @@ struct Ami {
 	uint8_t chip[AMI_CHIP_MOST], slow[AMI_SLOW_MOST];
 
 	uint32_t picture[AMI_WIDTH * AMI_HEIGHT];   // XRGB8888
+	uint32_t palette[64];                       // the colour registers as the picture has them, and those at half brightness
 	int16_t samples[AMI_SOUND_MOST * 2];
 	int soundFrames;
 };

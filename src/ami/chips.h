@@ -76,6 +76,7 @@ struct AmiChips {
 	uint8_t planesNew;               // a bit for the odd ones and one for the even, until they're loaded
 	uint16_t planesOnWay[6], planesHeld[6];   // all of them as the first plane's was fetched, and as they got to Denise
 	uint8_t planesTrip;              // the colour clocks until they get there
+	uint16_t drawn, drawTo;          // the colour clocks of this line Denise has drawn, and those it could have
 	uint8_t windowOn, planesSeen;    // seen: a bitplane word has come on this line, without which no sprite is shown
 	uint16_t color[32], held;        // held: hold-and-modify's last colour
 	uint16_t clxcon, clxdat;
@@ -120,6 +121,7 @@ void irqArrives(struct Ami* ami);   // the oldest change of interrupt level gets
 void ciasRun(struct Ami* ami);                       // to the present
 uint8_t ciasRead(struct Ami* ami, int which, unsigned reg);
 void ciasWrite(struct Ami* ami, int which, unsigned reg, uint8_t data);
+void chipsDraw(struct Ami* ami);                     // brings the picture up to the beam
 void chipsInput(struct Ami* ami);                    // takes a frame's input
 void chipsLoaded(struct Ami* ami);                   // makes a loaded state safe
 void chipsDiskLeaves(struct Ami* ami, int drive);     // before a disk is taken out
