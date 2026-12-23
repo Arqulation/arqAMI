@@ -18,6 +18,10 @@ every game of its kind starts and answers input.
       potentiometer lines
 - [x] Kickstart 1.3 to its insert-disk screen
 - [ ] The chips' timing against tests with pictures from real machines (CIA, Agnus, Denise and Paula)
+  - [x] The beam's registers, short and long fields, the copper's waits, the CIAs' clocks and alarms
+  - [x] When the 68000 sees an interrupt, for each instruction. Left: one of the beam's 12 tables of values is 2 low
+    throughout, and a trap or two sees an interrupt a row early
+  - [ ] The blitter's slots, bitplane and sprite fetches, display windows, sound
 - [ ] Speed: only what changes worked out for each colour clock
 - [x] Writing to disks, what's written kept beside the saves
 - [ ] Four drives (one works: stepping, motor, index, ready and disk-change lines)
