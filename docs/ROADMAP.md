@@ -8,7 +8,7 @@ every game of its kind starts and answers input.
 
 - [x] The 68000 (Arqulators') running Kickstart from memory
 - [x] .adf images as the cells a drive reads (Arqulators, `floppy/`)
-- [ ] .ipf images: weak cells, long tracks, cells of uneven length
+- [x] .ipf images: weak cells, long tracks, cells of uneven length
 - [ ] The two 8520 CIAs (new in Arqulators, with the 6526): timers, the clocks, the serial port the keyboard uses
 - [ ] Agnus: each colour clock of a line given to refresh, disk, sound, sprites, bitplanes, copper, blitter or
       the CPU, which runs the others on while it waits

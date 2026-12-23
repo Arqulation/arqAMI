@@ -26,7 +26,7 @@ static retro_log_printf_t logger;
 static struct Ami ami;
 static bool loaded;
 
-#define DISK_EXTENSIONS "adf"
+#define DISK_EXTENSIONS "adf|ipf"
 
 // --- The options
 
@@ -47,6 +47,8 @@ static struct retro_core_options_v2 options = { categories, optionDefinitions };
 
 void retro_set_environment(retro_environment_t cb) {
 	environ_cb = cb;
+	bool noGame = true;  // (a computer starts without a disk)
+	cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &noGame);
 	arqVfsSetup(cb);
 	optionsGive(cb, &options);
 	struct retro_log_callback log;
@@ -181,7 +183,7 @@ static uint8_t* readGame(const struct retro_game_info* game, size_t* size) {
 
 bool retro_load_game(const struct retro_game_info* game) {
 	enum retro_pixel_format format = RETRO_PIXEL_FORMAT_XRGB8888;
-	if (!game || !environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format)) {
+	if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format)) {
 		return false;
 	}
 	optionsRefresh(environ_cb);
@@ -191,14 +193,21 @@ bool retro_load_game(const struct retro_game_info* game) {
 		arqLoadError(environ_cb, logger, "arqAMI", "the %s's Kickstart 1.3 (kick34005.A500) isn't in the system folder", amiModels[ami.model].name);
 		return false;
 	}
-	size_t size = 0;
-	uint8_t* const data = readGame(game, &size);
-	struct ArqDisk* const disk = data ? arqDiskOpen(data, size) : NULL;
-	free(data);
-	if (!disk || arqDiskKind(disk) != ARQ_DISK_ADF) {
-		arqDiskClose(disk);
-		arqLoadError(environ_cb, logger, "arqAMI", data ? "this isn't an Amiga disk it can read" : "the game couldn't be read");
-		return false;
+	struct ArqDisk* disk = NULL;
+	if (game) {
+		size_t size = 0;
+		uint8_t* const data = readGame(game, &size);
+		bool const read = data != NULL;
+		disk = read ? arqDiskOpen(data, size) : NULL;
+		free(data);
+		// (An .ipf that doesn't name its machine might be the Amiga's)
+		enum ArqDiskKind const kind = disk ? arqDiskKind(disk) : ARQ_DISK_SECTORS;
+		unsigned const machines = disk ? arqDiskPlatforms(disk) : 0;
+		if ((kind != ARQ_DISK_ADF && kind != ARQ_DISK_IPF) || (machines && !(machines & 1u << ARQ_DISK_AMIGA))) {
+			arqDiskClose(disk);
+			arqLoadError(environ_cb, logger, "arqAMI", read ? "this isn't an Amiga disk it can read" : "the game couldn't be read");
+			return false;
+		}
 	}
 	amiInsert(&ami, 0, disk);
 	amiPower(&ami);

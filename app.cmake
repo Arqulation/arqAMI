@@ -16,8 +16,8 @@ set(APP_MIME application/zip)
 # The console's screen: the window is a multiple of it before a game says its own.
 set(APP_WINDOW 376 288)
 # The game list's files (archives too), and what's looked for inside an archive.
-set(APP_EXTENSIONS adf zip 7z)
-set(APP_ARCHIVED adf)
+set(APP_EXTENSIONS adf ipf zip 7z)
+set(APP_ARCHIVED adf ipf)
 # The systems: each one's key (its folder setting is <key>_folder), name, and the folder names it's
 # found by in the Games folder (its key and these, any case).
 set(APP_SYSTEMS amiga)
