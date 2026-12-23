@@ -4,6 +4,8 @@
 
 // amitest: the machine on a small ROM made here: the ROM at address 0 until CIA A's port moves it, memory, the
 // background colour, a frame's length, and save states, good and spoilt.
+#define M68K_FAULTS
+#include "m68k.h"
 #include "ami/ami.h"
 
 #include <stddef.h>
@@ -99,6 +101,36 @@ static void input(void) {
 	amiRunFrame(&ami);
 	check("a joystick in the mouse's port", amiRead(&ami, 0xDFF00A, 1, 1) & 0x303, 0x300);
 	ami.input.lines[0] = 0;
+}
+
+// The trace bit: an exception after the instruction, but none after one the 68000 refuses
+static void trace(void) {
+	static const uint16_t program[] = { 0x007C, 0x8000, 0x7001, 0x4AFC };   // ori #$8000,sr; moveq #1,d0; illegal
+	for (int i = 0; i < 4; i++) {
+		amiWrite(&ami, 0x400 + 2 * (uint32_t) i, program[i], 1, 1);
+	}
+	static const uint32_t vectors[2][2] = { { 0x24, 0x480 }, { 0x10, 0x500 } };
+	for (int i = 0; i < 2; i++) {
+		amiWrite(&ami, vectors[i][0], 0, 1, 1);
+		amiWrite(&ami, vectors[i][0] + 2, (uint16_t) vectors[i][1], 1, 1);
+	}
+	amiWrite(&ami, 0x480, 0x5281, 1, 1);   // addq.l #1,d1
+	amiWrite(&ami, 0x482, 0x4E73, 1, 1);   // rte
+	amiWrite(&ami, 0x500, 0x60FE, 1, 1);   // bra to itself
+	struct M68000 cpu;
+	memset(&cpu, 0, sizeof(cpu));
+	cpu.r.s = 1;
+	cpu.r.i = 7;
+	cpu.r.a[7] = 0x1000;
+	cpu.r.ir = program[0];
+	cpu.r.irc = program[1];
+	cpu.r.pc = 0x404;
+	amiCpuStateLoad((const uint8_t*) &cpu.r);
+	amiRunFrame(&ami);
+	amiCpuStateSave((uint8_t*) &cpu.r);
+	check("a traced program goes on", cpu.r.d[0], 1);
+	check("and is traced once", cpu.r.d[1], 1);
+	check("up to an instruction that's refused", cpu.r.pc >= 0x500 && cpu.r.pc < 0x508, 1);
 }
 
 static void frames(int n) {
@@ -230,6 +262,7 @@ int main(void) {
 	}
 	input();
 	disk();
+	trace();
 	free(state);
 	free(again);
 	free(third);

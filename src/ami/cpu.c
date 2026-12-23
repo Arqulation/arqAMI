@@ -56,6 +56,20 @@ void amiCpuPower(struct Ami* ami) {
 	amiCpuReset();
 }
 
+// With the trace bit set as it starts, an instruction is followed by an exception (games' protections decrypt
+// themselves in it). Not one that was refused, though: the bit is off then, by its own exception, with nothing else
+// about the instruction to have turned it off
+static void traced(void) {
+	bool const wasSupervisor = cpu.r.s;
+	m68kInstruction();
+	uint16_t const op = cpu.r.ird;
+	bool const traps = (op & 0xFFF0) == 0x4E40 || op == 0x4E76 || (op & 0xF1C0) == 0x4180 || (op & 0xF0C0) == 0x80C0;
+	bool const setsStatus = op == 0x4E72 || op == 0x4E73 || (op & 0xFFC0) == 0x46C0 || op == 0x027C || op == 0x0A7C;
+	if (cpu.r.t || traps || (setsStatus && wasSupervisor)) {
+		m_exception(Exception_Trap, Vector_Trace, 0);
+	}
+}
+
 void amiCpuRun(void) {
 	// An address error longjmps back here, its exception due before the next instruction.
 	setjmp(faultJump);
@@ -70,6 +84,8 @@ void amiCpuRun(void) {
 		} else if (cpu.r.stop || cpu.r.halt) {
 			machine->m.clock += 2;
 			machine->m.lookedAt = machine->m.clock / 2 + 2;
+		} else if (__builtin_expect(cpu.r.t, 0)) {
+			traced();
 		} else {
 			m68kInstruction();
 		}

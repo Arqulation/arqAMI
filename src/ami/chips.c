@@ -852,14 +852,19 @@ static void lineStep(struct AmiBlitter* b) {
 		b->pointer[2] += (uint32_t) (int32_t) (down * b->modulo[2]);
 		b->dot = 0;
 	}
-	b->pointer[0] = (b->pointer[0] & 0xFFFF0000) | (uint16_t) (b->pointer[0] + (uint32_t) (int32_t) b->modulo[minus ? 1 : 0]);
-	b->con1 = (uint16_t) ((con & 0x0FBF) | (b->pointer[0] & 0x8000 ? 0x40 : 0) | ((con & 0xF000) - 0x1000));
+	// (Without A the sum isn't kept up, and the line goes on as it was)
+	unsigned sign = con & 0x40;
+	if (b->con0 & 0x800) {
+		b->pointer[0] = (b->pointer[0] & 0xFFFF0000) | (uint16_t) (b->pointer[0] + (uint32_t) (int32_t) b->modulo[minus ? 1 : 0]);
+		sign = b->pointer[0] & 0x8000 ? 0x40 : 0;
+	}
+	b->con1 = (uint16_t) ((con & 0x0FBF) | sign | ((con & 0xF000) - 0x1000));
 }
 
 // A dot takes two clocks a word, three with B, and lines are drawn with two words: C comes in in the first and D goes
 // out in the second. No slot is taken for a channel that's off, D goes with C, and A never needs one. As in a copy, a
 // clock that needs no slot still waits for one the DMA has left. (The slots, and lines of other widths, are as long as
-// an A500's pictures have them. What B fetches isn't used)
+// an A500's pictures have them.) What B fetches takes the pattern's place
 static bool lineSlot(struct Ami* a, struct AmiBlitter* b, bool taken) {
 	if (taken) {
 		return false;
@@ -870,20 +875,19 @@ static bool lineSlot(struct Ami* a, struct AmiBlitter* b, bool taken) {
 	bool used = false;
 	if (slot == 'B') {
 		used = true;
+		loadB(b, fetch(a, b->pointer[1]));
+		b->pointer[1] += b->x + 1 == b->width ? (uint32_t) (int32_t) b->modulo[1] : 0;
 	} else if (slot == 'C') {
 		used = useC;
 		b->data[2] = useC ? fetch(a, b->pointer[2]) : b->data[2];
-		uint16_t x = (uint16_t) ((b->data[0] & b->firstMask) >> (b->con0 >> 12));
-		if (b->con1 & 2 && b->dot) {
-			x = 0;
-		}
-		b->dot = 1;
+		uint16_t const x = (uint16_t) ((b->data[0] & b->firstMask) >> (b->con0 >> 12));
 		uint16_t const y = b->data[1] >> (b->con1 >> 12) & 1 ? 0xFFFF : 0;
 		b->result = minterms((uint8_t) b->con0, x, y, b->data[2]);
 		b->zero &= !b->result;
 	} else if (slot == 'D') {
 		used = useC;
-		if (useC) {
+		// (With one dot a row the others aren't written, but still count as not zero)
+		if (useC && !(b->con1 & 2 && b->dot)) {
 			store(a, b->y ? b->pointer[2] : b->pointer[3], b->result);
 		}
 	}
@@ -891,6 +895,7 @@ static bool lineSlot(struct Ami* a, struct AmiBlitter* b, bool taken) {
 		b->step = 0;
 		if (++b->x == b->width) {
 			b->x = 0;
+			b->dot = 1;
 			lineStep(b);
 			b->pointer[3] = b->pointer[2];
 			b->busy = ++b->y < b->height;
