@@ -32,6 +32,17 @@ static void store(struct Ami* a, uint32_t at, uint16_t data) {
 
 // --- Interrupts
 
+void irqArrives(struct Ami* a) {
+	a->m.irq = a->m.irqLevel[0];
+	a->m.irqWaiting--;
+	for (int i = 0; i < a->m.irqWaiting; i++) {
+		a->m.irqLevel[i] = a->m.irqLevel[i + 1];
+		a->m.irqAt[i] = a->m.irqAt[i + 1];
+	}
+	a->m.irqLevel[a->m.irqWaiting] = 0;
+	a->m.irqAt[a->m.irqWaiting] = 0;
+}
+
 static void levels(struct Ami* a, uint64_t slot) {
 	struct AmiChips* const c = &a->m.chips;
 	uint16_t const cias = (uint16_t) ((a->m.cia[0].irq ? INT_PORTS : 0) | (a->m.cia[1].irq ? INT_EXTER : 0));
@@ -39,9 +50,13 @@ static void levels(struct Ami* a, uint64_t slot) {
 	uint16_t const on = c->intena & INT_MASTER ? c->intreq & c->intena & 0x3FFF : 0;
 	uint8_t const level = on & INT_EXTER ? 6 : on & (INT_RBF | INT_SYNC) ? 5 : on & 15 * INT_SOUND ? 4 : on & (INT_COPPER | INT_VBLANK | INT_BLIT) ? 3 :
 		on & INT_PORTS ? 2 : on ? 1 : 0;
-	if (level != a->m.irqNext) {
-		a->m.irqNext = level;
-		a->m.irqAt = slot + INT_DELAY;
+	uint8_t const last = a->m.irqWaiting ? a->m.irqLevel[a->m.irqWaiting - 1] : a->m.irq;
+	if (level != last) {
+		if (a->m.irqWaiting == AMI_IRQ_MOST) {
+			irqArrives(a);
+		}
+		a->m.irqLevel[a->m.irqWaiting] = level;
+		a->m.irqAt[a->m.irqWaiting++] = slot + INT_DELAY;
 	}
 }
 
@@ -708,7 +723,7 @@ static bool copperSlot(struct Ami* a, bool taken) {
 			if (reg < (c->copDanger ? 0x40 : 0x80)) {
 				c->copState = COP_OFF;
 			} else {
-				writeRegister(a, reg, c->copWord[1], c->clock);
+				writeRegister(a, reg, c->copWord[1], c->clock + 1);   // (Paula has it a clock after the 68000 would give it)
 			}
 		}
 		return true;
@@ -1252,6 +1267,11 @@ void chipsPower(struct Ami* a) {
 
 void chipsLoaded(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
+	a->m.irq &= 7;
+	a->m.irqWaiting = a->m.irqWaiting <= AMI_IRQ_MOST ? a->m.irqWaiting : 0;
+	for (int i = 0; i < AMI_IRQ_MOST; i++) {
+		a->m.irqLevel[i] &= 7;
+	}
 	c->h %= AMI_LINE_CLOCKS;
 	c->v &= 511;
 	c->longField &= 1;

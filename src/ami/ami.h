@@ -46,6 +46,8 @@ struct AmiModelInfo {
 };
 extern const struct AmiModelInfo amiModels[AMI_MODELS];
 
+enum { AMI_IRQ_MOST = 4 };   // the changes of interrupt level that can be on their way at once
+
 struct Ami {
 	enum AmiModel model;
 	bool ntsc;
@@ -59,8 +61,9 @@ struct Ami {
 	struct AmiState {
 		uint64_t clock;          // the 68000's clocks since power, two to a colour clock
 		uint64_t frameEnd;
-		uint8_t irq, irqNext;    // the level Paula asks the 68000 for, 0 for none, and the one on its way there
-		uint64_t irqAt;          // the colour clock it arrives
+		uint8_t irq;             // the level the 68000 sees Paula ask for, 0 for none
+		uint8_t irqWaiting, irqLevel[AMI_IRQ_MOST];   // and those on their way to it, the oldest first
+		uint64_t irqAt[AMI_IRQ_MOST], lookedAt;       // the colour clock each arrives, and the one the 68000 last looked in
 		uint16_t bus;            // what was last on the bus
 		struct AmiChips chips;
 		struct Cia cia[2];

@@ -15,10 +15,17 @@ static struct M68000 cpu;
 static struct Ami* machine;
 static jmp_buf faultJump;
 
+static inline uint16_t fetch(uint32_t address) {
+	machine->m.lookedAt = machine->m.clock / 2 + 2;
+	return amiRead(machine, address, 1, 1);
+}
+
 #define m68k cpu
 #define M68K_IDLE(clocks) (machine->m.clock += (clocks))
 #define M68K_WAIT(clocks) (machine->m.clock += (clocks))
 #define M68K_READ(upper, lower, address, data) amiRead(machine, (address), (upper), (lower))
+// (An instruction looks at the interrupts as it starts to fetch its last word, before any wait for the bus)
+#define M68K_FETCH(address) fetch(address)
 #define M68K_WRITE(upper, lower, address, data) amiWrite(machine, (address), (data), (upper), (lower))
 // (TAS can't lock the chip bus, but the CPU's own two cycles go through)
 #define M68K_LOCKABLE 1
@@ -54,14 +61,15 @@ void amiCpuRun(void) {
 	setjmp(faultJump);
 	while (machine->m.clock < machine->m.frameEnd) {
 		chipsRun(machine, machine->m.clock / 2);
-		if (machine->m.irq != machine->m.irqNext && machine->m.chips.clock >= machine->m.irqAt) {
-			machine->m.irq = machine->m.irqNext;
+		while (machine->m.irqWaiting && machine->m.lookedAt >= machine->m.irqAt[0]) {
+			irqArrives(machine);
 		}
 		// (Paula's interrupts, autovectored; level 7, whose edge rule this leaves out, is never asked for)
 		if (machine->m.irq > cpu.r.i && !cpu.r.halt) {
 			m68kInterrupt(Vector_Level1 + machine->m.irq - 1, machine->m.irq);
 		} else if (cpu.r.stop || cpu.r.halt) {
 			machine->m.clock += 2;
+			machine->m.lookedAt = machine->m.clock / 2 + 2;
 		} else {
 			m68kInstruction();
 		}

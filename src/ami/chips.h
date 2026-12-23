@@ -113,6 +113,7 @@ void chipsRun(struct Ami* ami, uint64_t clock);      // up to a colour clock
 void chipsGrant(struct Ami* ami, uint64_t clock);
 uint16_t chipsRead(struct Ami* ami, uint32_t reg);
 void chipsWrite(struct Ami* ami, uint32_t reg, uint16_t data);
+void irqArrives(struct Ami* ami);   // the oldest change of interrupt level gets to the 68000
 void ciasRun(struct Ami* ami);                       // to the present
 uint8_t ciasRead(struct Ami* ami, int which, unsigned reg);
 void ciasWrite(struct Ami* ami, int which, unsigned reg, uint8_t data);
