@@ -898,6 +898,9 @@ static bool lineSlot(struct Ami* a, struct AmiBlitter* b, bool taken) {
 static bool blitSlot(struct Ami* a, bool taken) {
 	struct AmiChips* const c = &a->m.chips;
 	struct AmiBlitter* const b = &c->blit;
+	if (b->told && !--b->told) {
+		raise(a, INT_BLIT);
+	}
 	if (!b->busy || !dma(c, DMA_BLIT)) {
 		return false;
 	}
@@ -951,7 +954,7 @@ static bool blitSlot(struct Ami* a, bool taken) {
 		}
 	}
 	if (!b->busy) {
-		raise(a, INT_BLIT);
+		b->told = 2;
 	}
 	return used;
 }

@@ -38,6 +38,7 @@ struct AmiBlitter {
 	uint16_t result;                 // the word on its way out
 	uint32_t resultAt;
 	uint8_t busy, zero, hasResult, step, wait, fillCarry, dot, ending, starved;
+	uint8_t told;             // the colour clocks until its interrupt, once it's done
 };
 
 struct AmiDrive {
