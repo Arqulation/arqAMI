@@ -1,0 +1,72 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+// The A500's 68000: Arqulators' core on the Amiga's bus. Each access runs through amiRead or amiWrite, where a
+// CPU that has to wait for the chip bus will run the other chips forward until it's given a slot.
+#define M68K_FAULTS
+#include "m68k.h"
+#include "ami.h"
+
+#include <setjmp.h>
+#include <string.h>
+
+static struct M68000 cpu;
+static struct Ami* machine;
+static jmp_buf faultJump;
+
+#define m68k cpu
+#define M68K_IDLE(clocks) (machine->m.clock += (clocks))
+#define M68K_WAIT(clocks) (machine->m.clock += (clocks))
+#define M68K_READ(upper, lower, address, data) amiRead(machine, (address), (upper), (lower))
+#define M68K_WRITE(upper, lower, address, data) amiWrite(machine, (address), (data), (upper), (lower))
+// (TAS can't lock the chip bus, but the CPU's own two cycles go through)
+#define M68K_LOCKABLE 1
+#define M68K_ADDRESS_ERROR() longjmp(faultJump, 1)
+#define M68K_SPLIT
+#include "m68k.inc"
+
+void amiCpuReset(void) {
+	cpu.r.s = 1;
+	cpu.r.t = 0;
+	cpu.r.i = 7;
+	cpu.r.stop = cpu.r.fault = cpu.r.faulting = cpu.r.halt = false;
+	cpu.r.a[7] = (uint32_t) amiRead(machine, 0, 1, 1) << 16 | amiRead(machine, 2, 1, 1);
+	cpu.r.pc = (uint32_t) amiRead(machine, 4, 1, 1) << 16 | amiRead(machine, 6, 1, 1);
+	if (setjmp(faultJump)) {
+		return;  // an odd reset vector: its address error is taken before the first instruction
+	}
+	m_prefetch();
+	m_prefetch();
+}
+
+void amiCpuPower(struct Ami* ami) {
+	machine = ami;
+	memset(&cpu, 0, sizeof(cpu));
+	m68kPower();
+	amiCpuReset();
+}
+
+void amiCpuRun(void) {
+	// An address error longjmps back here, its exception due before the next instruction.
+	setjmp(faultJump);
+	while (machine->m.clock < machine->m.frameEnd) {
+		// (Paula's interrupts, autovectored; level 7, whose edge rule this leaves out, is never asked for)
+		if (machine->m.irq > cpu.r.i && !cpu.r.halt) {
+			m68kInterrupt(Vector_Level1 + machine->m.irq - 1, machine->m.irq);
+		} else if (cpu.r.stop || cpu.r.halt) {
+			machine->m.clock = machine->m.frameEnd;
+		} else {
+			m68kInstruction();
+		}
+	}
+}
+
+uint32_t amiCpuPc(void) { return cpu.r.pc; }
+size_t amiCpuStateSize(void) { return sizeof(cpu.r); }
+void amiCpuStateSave(uint8_t* out) { memcpy(out, &cpu.r, sizeof(cpu.r)); }
+
+void amiCpuStateLoad(const uint8_t* in) {
+	memcpy(&cpu.r, in, sizeof(cpu.r));
+	m68kLoaded();
+}
