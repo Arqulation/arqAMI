@@ -586,8 +586,9 @@ static void denise(struct Ami* a) {
 			c->sprite[i].left = 0;
 		}
 	}
-	dot(c, 2 * h + 1, line ? line + x : NULL);
-	dot(c, 2 * h + 2, line ? line + x + 2 : NULL);
+	// Denise's own counter goes on from $1C7 to 2, one dot into Agnus's line
+	dot(c, c->h ? 2u * c->h + 1 : 0x1C7, line ? line + x : NULL);
+	dot(c, 2u * c->h + 2, line ? line + x + 2 : NULL);
 	if (line && !(c->con0 & 4)) {
 		memcpy(line + AMI_WIDTH + x, line + x, 4 * sizeof(*line));
 	}
