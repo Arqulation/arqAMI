@@ -581,8 +581,7 @@ static void denise(struct Ami* a) {
 		line = c->v || !wrapped ? pictureLine(a, wrapped ? c->v - 1u : c->v) : NULL;
 	}
 	if (c->h == WRAP_CLOCK) {
-		c->held = c->color[0];
-		c->windowOn = 0;
+		c->held = c->color[0];   // (the window stays as it is: with its stop never reached, it's open on the next line)
 		for (int i = 0; i < 8; i++) {
 			c->sprite[i].left = 0;
 		}
@@ -602,6 +601,9 @@ static void planesFetched(struct AmiChips* c) {
 	c->planesNew = 3;
 }
 
+// fetchLast: this group of eight clocks is the last, or the stop has come and the next one will be
+enum { FETCH_LAST = 1, FETCH_STOP = 2 };
+
 static bool planeSlot(struct Ami* a, uint16_t h) {
 	struct AmiChips* const c = &a->m.chips;
 	if (h == 0 || h == 0xE0) {
@@ -614,17 +616,21 @@ static bool planeSlot(struct Ami* a, uint16_t h) {
 		}
 		c->fetching = 1;
 		c->fetchAt = c->fetchLast = 0;
+	} else if (h == (c->fetchStop & 0xFC)) {
+		c->fetchLast |= FETCH_STOP;   // (one at the start's own clock is missed)
 	}
-	uint16_t const stop = c->fetchStop > 0xD8 ? 0xD8 : c->fetchStop & 0xFC;
-	if (!c->fetchAt && h >= stop) {
-		c->fetchLast = 1;
+	if (h == 0xD8) {
+		c->fetchLast |= FETCH_STOP;
+	}
+	if (!c->fetchAt && c->fetchLast & FETCH_STOP) {
+		c->fetchLast = FETCH_LAST;
 	}
 	static const uint8_t low[8] = { 0, 4, 6, 2, 0, 3, 5, 1 }, high[8] = { 4, 2, 3, 1, 4, 2, 3, 1 };
 	bool const hires = c->con0 & 0x8000;
 	unsigned const at = c->fetchAt, plane = (hires ? high : low)[at], count = c->con0 >> 12 & 7;
-	bool const last = c->fetchLast && (!hires || at >= 4);
+	bool const last = c->fetchLast & FETCH_LAST && (!hires || at >= 4);
 	c->fetchAt = (at + 1) & 7;
-	if (!c->fetchAt && c->fetchLast) {
+	if (!c->fetchAt && c->fetchLast & FETCH_LAST) {
 		c->fetching = 0;
 	}
 	// (Seven planes fetch four, and a high-resolution picture has no more)
@@ -985,15 +991,21 @@ static void lineStart(struct Ami* a) {
 	}
 	ciasNext(a);
 	levels(a, a->m.chips.clock);
-	if (c->v == (c->windowStart >> 8)) {
-		c->windowOpen = 1;
-	}
-	if (c->v == ((c->windowStop >> 8) | (~c->windowStop >> 7 & 0x100))) {
-		c->windowOpen = 0;
-	}
-	c->windowOpen = c->v ? c->windowOpen : 0;
 	for (int i = 0; i < 4; i++) {
 		c->drive[i].speed += c->drive[i].motor && c->drive[i].speed < SPIN_UP ? AMI_LINE_CLOCKS : 0;
+	}
+}
+
+// The display window's lines are compared all the time, so they matter as a line starts and when they're written. Like
+// the rest of the DMA, this sees the beam two clocks sooner
+static void windowLines(struct AmiChips* c) {
+	uint32_t v = c->v + (c->h + SLOTS_AHEAD >= AMI_LINE_CLOCKS);
+	v = v >= c->fieldLines + 256u ? 0 : v;
+	if (v == (uint32_t) (c->windowStart >> 8)) {
+		c->windowOpen = 1;
+	}
+	if (!v || v == (uint32_t) ((c->windowStop >> 8) | (~c->windowStop >> 7 & 0x100))) {
+		c->windowOpen = 0;
 	}
 }
 
@@ -1006,6 +1018,9 @@ static bool clockRun(struct Ami* a, bool cpu) {
 	denise(a);
 	bool taken = false;
 	uint16_t const h = (uint16_t) ((c->h + SLOTS_AHEAD) % AMI_LINE_CLOCKS);
+	if (!h) {
+		windowLines(c);
+	}
 	if (h & 1 && h < 0x35) {
 		if (h <= 5) {
 			taken = true;   // refresh, whose fourth is at the end of the line
@@ -1217,8 +1232,8 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	case 0x084: case 0x086: setHalf(&c->copStart[1], reg, data); break;
 	case 0x088: copperJump(c, 0); break;
 	case 0x08A: copperJump(c, 1); break;
-	case 0x08E: c->windowStart = data; break;
-	case 0x090: c->windowStop = data; break;
+	case 0x08E: c->windowStart = data; windowLines(c); break;
+	case 0x090: c->windowStop = data; windowLines(c); break;
 	case 0x092: c->fetchStart = data & 0xFC; break;
 	case 0x094: c->fetchStop = data & 0xFC; break;
 	case 0x096: c->dmacon = setClear(c->dmacon, data, 0x7FF); break;
