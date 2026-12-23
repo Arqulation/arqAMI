@@ -22,6 +22,8 @@ static jmp_buf faultJump;
 #define M68K_WRITE(upper, lower, address, data) amiWrite(machine, (address), (data), (upper), (lower))
 // (TAS can't lock the chip bus, but the CPU's own two cycles go through)
 #define M68K_LOCKABLE 1
+// (Autovectored by the board at once: a cycle like any other, 44 clocks in all)
+#define M68K_IACK(level) (machine->m.clock += 4)
 #define M68K_ADDRESS_ERROR() longjmp(faultJump, 1)
 #define M68K_SPLIT
 #include "m68k.inc"

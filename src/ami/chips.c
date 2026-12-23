@@ -14,7 +14,7 @@ enum { INT_TBE = 1, INT_DISK = 2, INT_SOFT = 4, INT_PORTS = 8, INT_COPPER = 16, 
 	INT_SYNC = 0x1000, INT_EXTER = 0x2000, INT_MASTER = 0x4000 };
 enum { COP_OFF, COP_FIRST, COP_SECOND, COP_IDLE, COP_WAIT, COP_SKIP };
 enum { NO_DRIVE = 4, SPIN_UP = 1700000 };   // (the motor's half a second)
-enum { INT_DELAY = 2 };   // the colour clocks from Paula to the 68000
+enum { INT_DELAY = 5 };   // the colour clocks from a slot that asks for an interrupt to the 68000 seeing it
 enum { FIRST_CLOCK = 0x33, WRAP_CLOCK = 12 };   // the picture's first colour clock, and where a line's last ones end
 
 static bool dma(const struct AmiChips* c, unsigned which) { return (c->dmacon & (DMA_ALL | which)) == (DMA_ALL | which); }
@@ -32,21 +32,22 @@ static void store(struct Ami* a, uint32_t at, uint16_t data) {
 
 // --- Interrupts
 
-static void levels(struct Ami* a) {
+static void levels(struct Ami* a, uint64_t slot) {
 	struct AmiChips* const c = &a->m.chips;
-	c->intreq |= (uint16_t) ((a->m.cia[0].irq ? INT_PORTS : 0) | (a->m.cia[1].irq ? INT_EXTER : 0));
+	uint16_t const cias = (uint16_t) ((a->m.cia[0].irq ? INT_PORTS : 0) | (a->m.cia[1].irq ? INT_EXTER : 0));
+	c->intreq |= cias;
 	uint16_t const on = c->intena & INT_MASTER ? c->intreq & c->intena & 0x3FFF : 0;
 	uint8_t const level = on & INT_EXTER ? 6 : on & (INT_RBF | INT_SYNC) ? 5 : on & 15 * INT_SOUND ? 4 : on & (INT_COPPER | INT_VBLANK | INT_BLIT) ? 3 :
 		on & INT_PORTS ? 2 : on ? 1 : 0;
 	if (level != a->m.irqNext) {
 		a->m.irqNext = level;
-		a->m.irqAt = c->clock + INT_DELAY;
+		a->m.irqAt = slot + INT_DELAY;
 	}
 }
 
 static void raise(struct Ami* a, uint16_t which) {
 	a->m.chips.intreq |= which;
-	levels(a);
+	levels(a, a->m.chips.clock);
 }
 
 // --- The CIAs: E is a tenth of the 68000's clock, five colour clocks
@@ -69,7 +70,7 @@ void ciasRun(struct Ami* a) {
 	}
 	keyboardRun(a);
 	ciasNext(a);
-	levels(a);
+	levels(a, a->m.chips.clock);
 }
 
 // --- The disk drives
@@ -247,7 +248,7 @@ static void disksTurn(struct Ami* a) {
 			c->diskEnds = 0;   // the last cell's end is the first one's start
 			ciasRun(a);
 			ciaFlag(&a->m.cia[1]);
-			levels(a);
+			levels(a, a->m.chips.clock);
 		}
 	}
 }
@@ -664,8 +665,8 @@ static uint32_t beamAt(const struct AmiChips* c, unsigned slot) {
 
 static uint16_t beam(const struct AmiChips* c, unsigned slot) { return (uint16_t) beamAt(c, slot); }
 
-// And as the 68000 reads it, whose slot has gone by
-static uint32_t beamRead(const struct AmiChips* c) { return c->h ? beamAt(c, c->h - 1u) : (uint32_t) c->v << 8 | 2; }
+// And as the 68000 reads it, a slot having gone by, at the end of its cycle
+static uint32_t beamRead(const struct AmiChips* c) { return beamAt(c, c->h + 1u); }
 
 static bool copperReached(const struct AmiChips* c) {
 	uint16_t const mask = c->copWord[1] | 0x8000;
@@ -677,6 +678,8 @@ static void copperJump(struct AmiChips* c, int which) {
 	c->copState = COP_FIRST;
 	c->copSkip = 0;
 }
+
+static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t slot);
 
 static bool copperSlot(struct Ami* a, bool taken) {
 	struct AmiChips* const c = &a->m.chips;
@@ -705,7 +708,7 @@ static bool copperSlot(struct Ami* a, bool taken) {
 			if (reg < (c->copDanger ? 0x40 : 0x80)) {
 				c->copState = COP_OFF;
 			} else {
-				chipsWrite(a, reg, c->copWord[1]);
+				writeRegister(a, reg, c->copWord[1], c->clock);
 			}
 		}
 		return true;
@@ -931,7 +934,7 @@ static void lineStart(struct Ami* a) {
 		raise(a, INT_VBLANK);
 	}
 	ciasNext(a);
-	levels(a);
+	levels(a, a->m.chips.clock);
 	if (c->v == (c->windowStart >> 8)) {
 		c->windowOpen = 1;
 	}
@@ -1086,7 +1089,7 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	return 0xFFFF;
 }
 
-void chipsWrite(struct Ami* a, uint32_t reg, uint16_t data) {
+static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t slot) {
 	struct AmiChips* const c = &a->m.chips;
 	struct AmiBlitter* const b = &c->blit;
 	if (reg >= 0x180) {
@@ -1170,8 +1173,8 @@ void chipsWrite(struct Ami* a, uint32_t reg, uint16_t data) {
 	case 0x094: c->fetchStop = data & 0xFC; break;
 	case 0x096: c->dmacon = setClear(c->dmacon, data, 0x7FF); break;
 	case 0x098: c->clxcon = data; break;
-	case 0x09A: c->intena = setClear(c->intena, data, 0x7FFF); levels(a); break;
-	case 0x09C: c->intreq = setClear(c->intreq, data, 0x3FFF); levels(a); break;
+	case 0x09A: c->intena = setClear(c->intena, data, 0x7FFF); levels(a, slot); break;
+	case 0x09C: c->intreq = setClear(c->intreq, data, 0x3FFF); levels(a, slot); break;
 	case 0x09E: c->adkcon = setClear(c->adkcon, data, 0x7FFF); break;
 	case 0x100: c->con0 = data; break;
 	case 0x102: c->con1 = data; break;
@@ -1180,6 +1183,9 @@ void chipsWrite(struct Ami* a, uint32_t reg, uint16_t data) {
 	case 0x10A: c->planeModulo[1] = (int16_t) (data & 0xFFFE); break;
 	}
 }
+
+// (the 68000's, whose slot has gone by)
+void chipsWrite(struct Ami* a, uint32_t reg, uint16_t data) { writeRegister(a, reg, data, a->m.chips.clock - 1); }
 
 // --- The CIAs' registers and pins
 
@@ -1191,7 +1197,7 @@ uint8_t ciasRead(struct Ami* a, int which, unsigned reg) {
 	}
 	uint8_t const v = ciaRead(c, reg);
 	ciasNext(a);
-	levels(a);
+	levels(a, a->m.chips.clock);
 	return v;
 }
 
@@ -1207,7 +1213,7 @@ void ciasWrite(struct Ami* a, int which, unsigned reg, uint8_t data) {
 		keyboardLine(a);
 	}
 	ciasNext(a);
-	levels(a);
+	levels(a, a->m.chips.clock);
 }
 
 // --- Power
@@ -1227,7 +1233,7 @@ void chipsReset(struct Ami* a) {
 	}
 	diskSeek(a, false);
 	ciasNext(a);
-	levels(a);
+	levels(a, a->m.chips.clock);
 }
 
 void chipsPower(struct Ami* a) {
@@ -1311,5 +1317,5 @@ void chipsLoaded(struct Ami* a) {
 		}
 	}
 	ciasNext(a);
-	levels(a);
+	levels(a, a->m.chips.clock);
 }
