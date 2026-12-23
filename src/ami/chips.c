@@ -856,15 +856,16 @@ static void lineStep(struct AmiBlitter* b) {
 	b->con1 = (uint16_t) ((con & 0x0FBF) | (b->pointer[0] & 0x8000 ? 0x40 : 0) | ((con & 0xF000) - 0x1000));
 }
 
-// A dot takes four clocks, with a slot for C and one for D, or six when B is used, which takes two more. None of them
-// is taken for a channel that's off, D goes with C, and A never needs one. As in a copy, a clock that needs no slot
-// still waits for one the DMA has left. (The slots are as an A500's pictures have them. What B fetches isn't used)
+// A dot takes two clocks a word, three with B, and lines are drawn with two words: C comes in in the first and D goes
+// out in the second. No slot is taken for a channel that's off, D goes with C, and A never needs one. As in a copy, a
+// clock that needs no slot still waits for one the DMA has left. (The slots, and lines of other widths, are as long as
+// an A500's pictures have them. What B fetches isn't used)
 static bool lineSlot(struct Ami* a, struct AmiBlitter* b, bool taken) {
 	if (taken) {
 		return false;
 	}
 	bool const useB = b->con0 & 0x400, useC = b->con0 & 0x200;
-	const char* const sequence = useB ? "BC-BD-" : "C-D-";
+	const char* const sequence = b->x ? useB ? "BD-" : "D-" : useB ? "BC-" : "C-";
 	char const slot = sequence[b->step];
 	bool used = false;
 	if (slot == 'B') {
@@ -885,12 +886,15 @@ static bool lineSlot(struct Ami* a, struct AmiBlitter* b, bool taken) {
 		if (useC) {
 			store(a, b->y ? b->pointer[2] : b->pointer[3], b->result);
 		}
-		lineStep(b);
-		b->pointer[3] = b->pointer[2];
 	}
 	if (!sequence[++b->step]) {
 		b->step = 0;
-		b->busy = ++b->y < b->height;
+		if (++b->x == b->width) {
+			b->x = 0;
+			lineStep(b);
+			b->pointer[3] = b->pointer[2];
+			b->busy = ++b->y < b->height;
+		}
 	}
 	return used;
 }
