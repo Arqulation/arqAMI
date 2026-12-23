@@ -26,7 +26,7 @@ every game of its kind starts and answers input.
   - [x] The 68000's trace exception. Left: a status bit, and here and there the address, that an address error saves
   - [x] Bitplane and sprite fetches, and the display window. Left: a sprite's registers written within a few clocks of
     its own fetch, one collision test, and window edges no beam position meets
-  - [ ] Sound
+  - [x] Sound
 - [ ] Speed: only what changes worked out for each colour clock
 - [x] Writing to disks, what's written kept beside the saves
 - [ ] Four drives (one works: stepping, motor, index, ready and disk-change lines)

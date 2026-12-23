@@ -10,6 +10,7 @@
 //   INPUT="300+k40 310-k40 400+b16"  what is pressed and let go, and at which frame: a key (its raw code in
 //               hexadecimal), port 1's lines (a) or port 2's (b), or the mouse moving right (x) or down (y)
 //   DUMP=file   the chip memory and then the slow, at the end
+//   NOHASH=1    only the last picture is looked at, to time the machine
 //   STATES=1    saves and loads a state every 10 frames, through a machine filled with other bytes
 #include "ami/ami.h"
 
@@ -98,7 +99,7 @@ int main(int argc, char** argv) {
 		amiInsert(&ami, 0, disk);
 	}
 	ami.ntsc = getenv("NTSC") != NULL;
-	bool const eachFrame = getenv("FRAMES") != NULL, states = getenv("STATES") != NULL;
+	bool const eachFrame = getenv("FRAMES") != NULL, states = getenv("STATES") != NULL, unhashed = getenv("NOHASH") != NULL;
 	amiPower(&ami);
 	uint8_t* const state = malloc(amiStateSize(&ami));
 	uLong pictures = crc32(0, NULL, 0), sound = pictures, last = 0;
@@ -116,6 +117,9 @@ int main(int argc, char** argv) {
 			}
 		}
 		amiRunFrame(&ami);
+		if (unhashed && frame + 1 < frames) {
+			continue;
+		}
 		last = crc32(crc32(0, NULL, 0), (const Bytef*) ami.picture, sizeof(ami.picture));
 		pictures = crc32(pictures, (const Bytef*) &last, sizeof(last));
 		sound = crc32(sound, (const Bytef*) ami.samples, (uInt) ami.soundFrames * 4);

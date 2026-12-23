@@ -414,8 +414,7 @@ static void soundTick(struct Ami* a, int n) {
 			s->state = SOUND_FIRST;
 			s->request = 1;
 		} else if (!on && s->state) {
-			s->state = SOUND_OFF;
-			s->request = 0;
+			s->state = SOUND_OFF;   // (the word it asked for still comes, and is played)
 		}
 		return;
 	}
@@ -1303,7 +1302,7 @@ static bool clockRun(struct Ami* a, bool cpu) {
 		} else if (h >= 0x0D && h <= 0x13) {
 			int const n = (h - 0x0D) >> 1;
 			struct AmiSound* const s = &c->sound[n];
-			if (s->request && dma(c, 1u << n)) {
+			if (s->request && dma(c, 0)) {
 				s->request = 0;
 				uint16_t const data = fetch(a, s->pointer);
 				s->pointer += 2;
