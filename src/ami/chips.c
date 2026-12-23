@@ -122,6 +122,13 @@ static void writeOut(struct Ami* a) {
 	c->writeCount = 0;
 }
 
+// With no disk turning, Paula still takes a bit from the silence every two microseconds
+enum { EMPTY_CELL = 2000 };
+
+static bool readsNothing(const struct AmiChips* c) {
+	return c->selected == NO_DRIVE && c->diskOn && !c->diskWaiting && !(c->diskLength & 0x4000);
+}
+
 // Which track is under the head now
 static void diskSeek(struct Ami* a, bool anew) {
 	struct AmiChips* const c = &a->m.chips;
@@ -142,6 +149,9 @@ static void diskSeek(struct Ami* a, bool anew) {
 		c->writeAt = c->turn;
 	}
 	c->selected = now;
+	if (now == NO_DRIVE && was < NO_DRIVE) {
+		c->diskEnds = c->turn + EMPTY_CELL;
+	}
 	if (now < NO_DRIVE && (anew || moved)) {
 		c->headCylinder = cylinder;
 		c->headSide = side;
@@ -248,7 +258,8 @@ static void diskWrite(struct Ami* a) {
 // The colour clocks that can go by before the disk's next cell, or the next turn, may need a look
 static uint32_t turnQuiet(const struct Ami* a) {
 	const struct AmiChips* const c = &a->m.chips;
-	uint32_t const next = c->selected < NO_DRIVE && c->diskEnds < ARQ_DISK_TURN ? c->diskEnds : ARQ_DISK_TURN;
+	bool const cells = c->selected < NO_DRIVE || readsNothing(c);
+	uint32_t const next = cells && c->diskEnds < ARQ_DISK_TURN ? c->diskEnds : ARQ_DISK_TURN;
 	return c->writing || next <= c->turn ? 0 : (next - c->turn - 1) / (1000000000 / colorHz(a) + 1);
 }
 
@@ -263,6 +274,11 @@ static void turnClock(struct Ami* a) {
 			unsigned const bit = arqDiskNext(t, &c->diskAt, &c->diskEnds);
 			diskCell(a, bit);
 		}
+	} else {
+		while (readsNothing(c) && c->diskEnds <= c->turn && c->diskEnds < ARQ_DISK_TURN) {
+			c->diskEnds += EMPTY_CELL;
+			diskCell(a, 0);
+		}
 	}
 	if (c->turn >= ARQ_DISK_TURN) {
 		c->turn -= ARQ_DISK_TURN;
@@ -271,6 +287,8 @@ static void turnClock(struct Ami* a) {
 			ciasRun(a);
 			ciaFlag(&a->m.cia[1]);
 			levels(a, a->m.chips.clock);
+		} else {
+			c->diskEnds = EMPTY_CELL;
 		}
 	}
 }
@@ -324,7 +342,11 @@ static void diskLength(struct Ami* a, uint16_t data) {
 	disksTurn(a, c->clock);
 	c->turnCheck = c->clock;
 	// It starts on the second write with the top bit set
-	if (data & 0x8000 && c->diskLength & 0x8000 && data & 0x3FFF) {
+	if (data & 0x8000 && c->diskLength & 0x8000 && !(data & 0x3FFF)) {
+		// (No words at all are done at once, which a protection looks for)
+		c->diskOn = 0;
+		raise(a, INT_DISK);
+	} else if (data & 0x8000 && c->diskLength & 0x8000) {
 		if (c->writing) {
 			writeOut(a);
 			c->writing = 0;
@@ -335,10 +357,16 @@ static void diskLength(struct Ami* a, uint16_t data) {
 		c->writing = data >> 14 & 1;
 		c->writeLeft = 0;
 		c->diskWaiting = c->adkcon & 0x400 && !(data & 0x4000);
+		if (c->selected == NO_DRIVE) {
+			// (The silence before it isn't followed, but it has pushed out what was read last)
+			c->diskEnds = c->turn + EMPTY_CELL;
+			c->diskShift = 0;
+		}
 	} else if (!(data & 0x8000)) {
 		c->diskOn = 0;
 	}
 	c->diskLength = data;
+	c->turnCheck = c->clock;
 }
 
 // --- Sound: the manual's state machine (figure 5-8), a channel's state being whether it's silent, waiting for its

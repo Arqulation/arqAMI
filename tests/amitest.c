@@ -234,6 +234,14 @@ static void disk(void) {
 	arqDiskClose(made);
 	frames(2);
 	check("no disk, and it says it was changed", amiRead(&ami, 0xBFE000, 0, 1) & 4, 0);
+	amiWrite(&ami, 0xDFF09E, 0x0400, 1, 1);
+	diskDma(TO, 0x8000);
+	check("a read of no words is done at once", amiRead(&ami, 0xDFF01E, 1, 1) & 2, 2);
+	amiWrite(&ami, 0xDFF024, 0x4000, 1, 1);
+	diskDma(TO, 0x8000 | 48);
+	check("a read with no disk isn't", amiRead(&ami, 0xDFF01E, 1, 1) & 2, 0);
+	frames(1);
+	check("and reads nothing, up to its end", amiRead(&ami, 0xDFF01E, 1, 1) & 2 && !amiRead(&ami, TO, 1, 1) && !amiRead(&ami, TO + 94, 1, 1), 1);
 	free(state);
 }
 
