@@ -21,7 +21,10 @@ every game of its kind starts and answers input.
   - [x] The beam's registers, short and long fields, the copper's waits, the CIAs' clocks and alarms
   - [x] When the 68000 sees an interrupt, for each instruction. Left: one of the beam's 12 tables of values is 2 low
     throughout, and a trap or two sees an interrupt a row early
-  - [ ] The blitter's slots, bitplane and sprite fetches, display windows, sound
+  - [x] The blitter: its slots for each set of channels, lines, its interrupt and busy flag. Left: a few rows of copies
+    that use C and write D, and what a line of a width other than two words draws
+  - [x] The 68000's trace exception. Left: a status bit, and here and there the address, that an address error saves
+  - [ ] Bitplane and sprite fetches, display windows, sound
 - [ ] Speed: only what changes worked out for each colour clock
 - [x] Writing to disks, what's written kept beside the saves
 - [ ] Four drives (one works: stepping, motor, index, ready and disk-change lines)
