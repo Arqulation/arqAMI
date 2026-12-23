@@ -23,7 +23,7 @@ every game of its kind starts and answers input.
     throughout, and a trap or two sees an interrupt a row early
   - [x] The blitter: its slots for each set of channels, lines, its interrupt and busy flag. Left: a few rows of copies
     that use C and write D, and what a line of a width other than two words draws
-  - [x] The 68000's trace exception. Left: a status bit, and here and there the address, that an address error saves
+  - [x] The 68000's trace exception, and what an address error saves
   - [x] Bitplane and sprite fetches, and the display window. Left: a sprite's registers written within a few clocks of
     its own fetch, one collision test, and window edges no beam position meets
   - [x] Sound

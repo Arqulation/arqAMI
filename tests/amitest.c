@@ -133,6 +133,42 @@ static void trace(void) {
 	check("up to an instruction that's refused", cpu.r.pc >= 0x500 && cpu.r.pc < 0x508, 1);
 }
 
+// What an address error saves: the kind of access, the address, the instruction and the program counter, as a 68000
+// was seen to save them
+static void addressErrors(void) {
+	static const struct { uint16_t program[3], saved[4], a4; const char* name; } cases[] = {
+		{ { 0x301C, 0x4E71, 0x4E71 }, { 0x3015, 0x2001, 0x301C, 0x402 }, 0x2001, "an address error of move.w (a4)+,d0" },
+		{ { 0x3024, 0x4E71, 0x4E71 }, { 0x3035, 0x1FFF, 0x3024, 0x404 }, 0x1FFF, "of move.w -(a4),d0" },
+		{ { 0x2900, 0x4E71, 0x4E71 }, { 0x2905, 0x1FFF, 0x2900, 0x404 }, 0x2001, "of move.l d0,-(a4)" },
+		{ { 0x393C, 0x0068, 0x4E71 }, { 0x4E65, 0x1FFF, 0x4E71, 0x406 }, 0x2001, "of move.w #$68,-(a4)" },
+		{ { 0x4ED4, 0x4E71, 0x4E71 }, { 0x4ED6, 0x2001, 0x4ED4, 0x402 }, 0x2001, "of jmp (a4)" },
+	};
+	for (size_t n = 0; n < sizeof(cases) / sizeof(cases[0]); n++) {
+		for (uint32_t i = 0; i < 6; i++) {
+			amiWrite(&ami, 0x400 + 2 * i, i < 3 ? cases[n].program[i] : 0x4E71, 1, 1);
+		}
+		amiWrite(&ami, 0x0C, 0, 1, 1);
+		amiWrite(&ami, 0x0E, 0x500, 1, 1);
+		amiWrite(&ami, 0x500, 0x60FE, 1, 1);
+		struct M68000 cpu;
+		memset(&cpu, 0, sizeof(cpu));
+		cpu.r.s = 1;
+		cpu.r.i = 7;
+		cpu.r.a[4] = 0x2001;
+		cpu.r.a[7] = 0x1000;
+		cpu.r.ir = cases[n].program[0];
+		cpu.r.irc = cases[n].program[1];
+		cpu.r.pc = 0x404;
+		amiCpuStateLoad((const uint8_t*) &cpu.r);
+		amiRunFrame(&ami);
+		amiCpuStateSave((uint8_t*) &cpu.r);
+		uint16_t const* const e = cases[n].saved;
+		bool const same = amiRead(&ami, 0xFF2, 1, 1) == e[0] && amiRead(&ami, 0xFF6, 1, 1) == e[1] && amiRead(&ami, 0xFF8, 1, 1) == e[2] &&
+			amiRead(&ami, 0xFFE, 1, 1) == e[3] && cpu.r.a[4] == cases[n].a4;
+		check(cases[n].name, same, 1);
+	}
+}
+
 static void frames(int n) {
 	for (int i = 0; i < n; i++) {
 		amiRunFrame(&ami);
@@ -263,6 +299,7 @@ int main(void) {
 	input();
 	disk();
 	trace();
+	addressErrors();
 	free(state);
 	free(again);
 	free(third);
