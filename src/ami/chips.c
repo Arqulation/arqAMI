@@ -50,6 +50,7 @@ static void ciasNext(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
 	uint32_t const x = ciaNext(&a->m.cia[0]), y = ciaNext(&a->m.cia[1]);
 	c->ciaCheck = (c->ciaAt + (x < y ? x : y)) * 5;
+	c->ciaCheck = c->keyboard.next < c->ciaCheck ? c->keyboard.next : c->ciaCheck;
 }
 
 void ciasRun(struct Ami* a) {
@@ -61,6 +62,7 @@ void ciasRun(struct Ami* a) {
 		ciaRun(&a->m.cia[1], n);
 		c->ciaAt = now;
 	}
+	keyboardRun(a);
 	ciasNext(a);
 	levels(a);
 }
@@ -942,14 +944,42 @@ static void setHalf(uint32_t* p, uint32_t reg, uint16_t data) {
 	}
 }
 
+// A joystick's switches are on the wires the mouse turns its counters with, whose low two bits show them
+static uint16_t portCount(const struct Ami* a, int port) {
+	const struct AmiChips* const c = &a->m.chips;
+	if (!port && !c->stick) {
+		return c->mouse[0];
+	}
+	uint8_t const l = a->input.lines[port];
+	unsigned const x = (l & AMI_RIGHT ? 3u : 0) ^ (l & AMI_DOWN ? 1u : 0), y = (l & AMI_LEFT ? 3u : 0) ^ (l & AMI_UP ? 1u : 0);
+	return (uint16_t) ((c->mouse[port] & 0xFCFC) | y << 8 | x);
+}
+
+static int within(int v, int most) { return v < -most ? -most : v > most ? most : v; }
+
+void chipsInput(struct Ami* a) {
+	struct AmiChips* const c = &a->m.chips;
+	const struct AmiInput* const in = &a->input;
+	if (in->port != AMI_PORT_AUTO) {
+		c->stick = in->port == AMI_PORT_JOYSTICK;
+	} else if (in->mouseX || in->mouseY) {
+		c->stick = 0;
+	} else if (in->lines[0] & 15) {
+		c->stick = 1;
+	}
+	// (More than 127 between two looks reads as a move the other way)
+	c->mouse[0] = (uint16_t) ((((c->mouse[0] >> 8) + within(in->mouseY, 100)) & 0xFF) << 8 | ((c->mouse[0] + within(in->mouseX, 100)) & 0xFF));
+	keyboardFrame(a);
+}
+
 uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	struct AmiChips* const c = &a->m.chips;
 	switch (reg) {
 	case 0x002: return (uint16_t) ((c->dmacon & 0x7FF) | c->blit.busy << 14 | c->blit.zero << 13);
 	case 0x004: return (uint16_t) (c->longField << 15 | (a->ntsc ? 0x1000 : 0) | c->v >> 8);
 	case 0x006: return (uint16_t) ((c->v & 0xFF) << 8 | c->h);
-	case 0x00A: return c->mouse[0];
-	case 0x00C: return c->mouse[1];
+	case 0x00A: return portCount(a, 0);
+	case 0x00C: return portCount(a, 1);
 	case 0x00E: {
 		uint16_t const v = c->clxdat;
 		c->clxdat = 0;
@@ -957,7 +987,13 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	}
 	case 0x010: return c->adkcon;
 	case 0x012: case 0x014: return 0;
-	case 0x016: return (uint16_t) ((c->potgo | ~c->potgo >> 1) & 0x5500);   // a pin that isn't driven is pulled up
+	case 0x016: {   // a pin that isn't driven is pulled up, and a button pulls it down
+		uint16_t pins = (uint16_t) ((c->potgo | ~c->potgo >> 1) & 0x5500);
+		for (int i = 0; i < 2; i++) {
+			pins &= (uint16_t) ~((a->input.lines[i] & AMI_SECOND ? 0x400 : 0) << 4 * i | (a->input.lines[i] & AMI_THIRD ? 0x100 : 0) << 4 * i);
+		}
+		return pins;
+	}
 	case 0x018: return (uint16_t) (0x0800 | (c->intreq & INT_RBF) << 3 | (c->serialLeft ? 0 : 0x3000));
 	case 0x01A: {
 		uint16_t const v = (uint16_t) (c->diskByte | (c->diskOn && dma(c, DMA_DISK) ? 0x4000 : 0) | (c->diskLength & 0x4000) >> 1 |
@@ -1069,7 +1105,7 @@ uint8_t ciasRead(struct Ami* a, int which, unsigned reg) {
 	ciasRun(a);
 	struct Cia* const c = &a->m.cia[which];
 	if (!which) {
-		c->inA = (uint8_t) (0xC3 | driveLines(a));
+		c->inA = (uint8_t) ((0xC3 | driveLines(a)) & ~((a->input.lines[0] & AMI_FIRE ? 0x40 : 0) | (a->input.lines[1] & AMI_FIRE ? 0x80 : 0)));
 	}
 	uint8_t const v = ciaRead(c, reg);
 	ciasNext(a);
@@ -1084,6 +1120,9 @@ void ciasWrite(struct Ami* a, int which, unsigned reg, uint8_t data) {
 	ciaWrite(c, reg, data);
 	if (which && ciaPortB(c) != was) {
 		drivePort(a, was, ciaPortB(c));
+	}
+	if (!which) {
+		keyboardLine(a);
 	}
 	ciasNext(a);
 	levels(a);
@@ -1118,6 +1157,7 @@ void chipsPower(struct Ami* a) {
 	c->diskSync = 0x4489;
 	ciaPower(&a->m.cia[0], CIA_8520);
 	ciaPower(&a->m.cia[1], CIA_8520);
+	keyboardPower(a);
 	chipsReset(a);
 }
 
@@ -1132,6 +1172,7 @@ void chipsLoaded(struct Ami* a) {
 	uint64_t const now = a->m.clock / 2;
 	c->clock = c->clock + 1000 > now && c->clock < now + 1000 ? c->clock : now;
 	c->ciaAt = c->ciaAt <= c->clock / 5 && c->ciaAt + 1000 > c->clock / 5 ? c->ciaAt : c->clock / 5;
+	keyboardLoaded(a);
 	c->diskCount = c->diskCount > 4 ? 0 : c->diskCount;
 	uint32_t const hz = (uint32_t) amiClockHz(a) / 2;
 	c->turn %= ARQ_DISK_TURN;

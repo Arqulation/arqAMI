@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: GPL-2.0-or-later */
 #include "libretro.h"
 #include "files.h"
+#include "keys.h"
 #include "options.h"
+#include "osk.h"
 #include "ami/ami.h"
 
 #include <file/archive_file.h>
@@ -25,23 +27,275 @@ static retro_log_printf_t logger;
 
 static struct Ami ami;
 static bool loaded;
+static uint32_t shown[AMI_WIDTH * AMI_HEIGHT];   // the picture with the keyboard over it
 
 #define DISK_EXTENSIONS "adf|ipf"
 
 // --- The options
 
+// The keys, by the raw codes the keyboard sends
+static const struct KeysName keyNames[] = {
+	{ "Space", 0x40 }, { "Return", 0x44 }, { "Esc", 0x45 }, { "Tab", 0x42 }, { "Backspace", 0x41 },
+	{ "Delete", 0x46 }, { "Help", 0x5F }, { "Left Shift", 0x60 }, { "Right Shift", 0x61 }, { "Ctrl", 0x63 },
+	{ "Left Alt", 0x64 }, { "Right Alt", 0x65 }, { "Left Amiga", 0x66 }, { "Right Amiga", 0x67 },
+	{ "Cursor Up", 0x4C }, { "Cursor Down", 0x4D }, { "Cursor Left", 0x4F }, { "Cursor Right", 0x4E },
+	{ "F1", 0x50 }, { "F2", 0x51 }, { "F3", 0x52 }, { "F4", 0x53 }, { "F5", 0x54 }, { "F6", 0x55 },
+	{ "F7", 0x56 }, { "F8", 0x57 }, { "F9", 0x58 }, { "F10", 0x59 }, { "0", 0x0A }, { "1", 0x01 }, { "2", 0x02 },
+	{ "3", 0x03 }, { "4", 0x04 }, { "5", 0x05 }, { "6", 0x06 }, { "7", 0x07 }, { "8", 0x08 }, { "9", 0x09 },
+	{ "A", 0x20 }, { "B", 0x35 }, { "C", 0x33 }, { "D", 0x22 }, { "E", 0x12 }, { "F", 0x23 }, { "G", 0x24 },
+	{ "H", 0x25 }, { "I", 0x17 }, { "J", 0x26 }, { "K", 0x27 }, { "L", 0x28 }, { "M", 0x37 }, { "N", 0x36 },
+	{ "O", 0x18 }, { "P", 0x19 }, { "Q", 0x10 }, { "R", 0x13 }, { "S", 0x21 }, { "T", 0x14 }, { "U", 0x16 },
+	{ "V", 0x34 }, { "W", 0x11 }, { "X", 0x32 }, { "Y", 0x15 }, { "Z", 0x31 }, { "Pad 0", 0x0F },
+	{ "Pad 1", 0x1D }, { "Pad 2", 0x1E }, { "Pad 3", 0x1F }, { "Pad 4", 0x2D }, { "Pad 5", 0x2E },
+	{ "Pad 6", 0x2F }, { "Pad 7", 0x3D }, { "Pad 8", 0x3E }, { "Pad 9", 0x3F }, { "Pad Enter", 0x43 },
+	{ NULL, -1 },
+};
+#define KEY_OPTION(key, button, first) { "arq_ami_key_" key, button " Button's Key", button " Button", \
+	"The key this button of controller 1 presses.", NULL, "input_keys", { { NULL, NULL } }, first }
+#define SWITCH_VALUES { { "enabled", "On" }, { "disabled", "Off" }, { NULL, NULL } }
+
 static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_ami_region", "Region", NULL,
 		"PAL: 50 frames a second, as most Amigas and their games are. NTSC: 60. Applies on Restart.",
 		NULL, "system", { { "pal", "PAL (50 Hz)" }, { "ntsc", "NTSC (60 Hz)" }, { NULL, NULL } }, "pal" },
+	{ "arq_ami_port1", "Amiga Port 1", NULL,
+		"What's in the mouse's port. Auto: the mouse, until controller 2 is used as a joystick there. Controller 1 "
+		"is always the joystick in port 2, where most games want it.",
+		NULL, "input", { { "auto", "Auto" }, { "mouse", "Mouse" }, { "joystick", "Joystick" }, { NULL, NULL } }, "auto" },
+	{ "arq_ami_mouse_stick", "Mouse on the Right Stick", NULL,
+		"The right stick moves the mouse. R2 is its left button and L2 its right one, with this on or off.",
+		NULL, "input", SWITCH_VALUES, "enabled" },
+	{ "arq_ami_mouse_speed", "Mouse Speed", NULL,
+		"How far the mouse goes for a move of yours, or of the right stick.",
+		NULL, "input", { { "50", "50%" }, { "75", "75%" }, { "100", "100%" }, { "150", "150%" }, { "200", "200%" }, { NULL, NULL } }, "100" },
+	{ "arq_ami_osk", "On-Screen Keyboard", NULL,
+		"Select opens a keyboard over the picture. A presses a key, Y holds one down until it's pressed again, and "
+		"L and R change pages.",
+		NULL, "input", SWITCH_VALUES, "enabled" },
+	KEY_OPTION("x", "X", "Space"),
+	KEY_OPTION("y", "Y", "Return"),
+	KEY_OPTION("start", "Start", "P"),
+	KEY_OPTION("l", "L", "F1"),
+	KEY_OPTION("r", "R", "F2"),
+	KEY_OPTION("l3", "L3", "Esc"),
+	KEY_OPTION("r3", "R3", "F10"),
 	{ NULL, NULL, NULL, NULL, NULL, NULL, { { NULL, NULL } }, NULL },
 };
 
 static struct retro_core_option_v2_category categories[] = {
 	{ "system", "System", "The computer." },
+	{ "input", "Input", "The mouse, the joysticks and the keyboard on the screen." },
+	{ "input_keys", "Input: Keys", "The keys controller 1's other buttons press." },
 	{ NULL, NULL, NULL },
 };
 static struct retro_core_options_v2 options = { categories, optionDefinitions };
+
+static unsigned pictureHeight(void) { return ami.ntsc ? 2 * 240 : AMI_HEIGHT; }
+
+// --- Input
+
+// Controller 1's buttons with a key of their own, until the player picks another
+static const struct {
+	unsigned id;
+	const char* option;
+	int key;
+} buttons[] = {
+	{ RETRO_DEVICE_ID_JOYPAD_X, "arq_ami_key_x", 0x40 }, { RETRO_DEVICE_ID_JOYPAD_Y, "arq_ami_key_y", 0x44 },
+	{ RETRO_DEVICE_ID_JOYPAD_START, "arq_ami_key_start", 0x19 }, { RETRO_DEVICE_ID_JOYPAD_L, "arq_ami_key_l", 0x50 },
+	{ RETRO_DEVICE_ID_JOYPAD_R, "arq_ami_key_r", 0x51 }, { RETRO_DEVICE_ID_JOYPAD_L3, "arq_ami_key_l3", 0x45 },
+	{ RETRO_DEVICE_ID_JOYPAD_R3, "arq_ami_key_r3", 0x59 },
+};
+enum { BUTTONS = sizeof(buttons) / sizeof(*buttons) };
+static int buttonKeys[BUTTONS];
+static bool oskWanted = true, stickMouse = true;
+static int mouseSpeed = 100;
+
+// The player's keyboard: each key where it is on the Amiga's
+static const struct KeysHeld heldKeys[] = {
+	{ RETROK_UNKNOWN, -1, -1 },
+};
+
+// The keyboard on the screen, and its number pad
+static const struct OskKey keyboardKeys[] = {
+	{ "ESC", 0, 0, 3, 0, 0x45 }, { "F1", 0, 3, 3, 0, 0x50 }, { "F2", 0, 6, 3, 0, 0x51 },
+	{ "F3", 0, 9, 3, 0, 0x52 }, { "F4", 0, 12, 3, 0, 0x53 }, { "F5", 0, 15, 3, 0, 0x54 },
+	{ "F6", 0, 18, 3, 0, 0x55 }, { "F7", 0, 21, 3, 0, 0x56 }, { "F8", 0, 24, 3, 0, 0x57 },
+	{ "F9", 0, 27, 3, 0, 0x58 }, { "F10", 0, 30, 4, 0, 0x59 }, { "GRV", 1, 0, 2, 0, 0x00 },
+	{ "1", 1, 2, 2, 0, 0x01 }, { "2", 1, 4, 2, 0, 0x02 }, { "3", 1, 6, 2, 0, 0x03 }, { "4", 1, 8, 2, 0, 0x04 },
+	{ "5", 1, 10, 2, 0, 0x05 }, { "6", 1, 12, 2, 0, 0x06 }, { "7", 1, 14, 2, 0, 0x07 },
+	{ "8", 1, 16, 2, 0, 0x08 }, { "9", 1, 18, 2, 0, 0x09 }, { "0", 1, 20, 2, 0, 0x0A },
+	{ "-", 1, 22, 2, 0, 0x0B }, { "=", 1, 24, 2, 0, 0x0C }, { "\\", 1, 26, 2, 0, 0x0D },
+	{ "BS", 1, 28, 3, 0, 0x41 }, { "DEL", 1, 31, 3, 0, 0x46 }, { "TAB", 2, 0, 3, 0, 0x42 },
+	{ "Q", 2, 3, 2, 0, 0x10 }, { "W", 2, 5, 2, 0, 0x11 }, { "E", 2, 7, 2, 0, 0x12 }, { "R", 2, 9, 2, 0, 0x13 },
+	{ "T", 2, 11, 2, 0, 0x14 }, { "Y", 2, 13, 2, 0, 0x15 }, { "U", 2, 15, 2, 0, 0x16 },
+	{ "I", 2, 17, 2, 0, 0x17 }, { "O", 2, 19, 2, 0, 0x18 }, { "P", 2, 21, 2, 0, 0x19 },
+	{ "[", 2, 23, 2, 0, 0x1A }, { "]", 2, 25, 2, 0, 0x1B }, { "RETURN", 2, 27, 7, 0, 0x44 },
+	{ "CTRL", 3, 0, 4, 0, 0x63 }, { "A", 3, 4, 2, 0, 0x20 }, { "S", 3, 6, 2, 0, 0x21 }, { "D", 3, 8, 2, 0, 0x22 },
+	{ "F", 3, 10, 2, 0, 0x23 }, { "G", 3, 12, 2, 0, 0x24 }, { "H", 3, 14, 2, 0, 0x25 },
+	{ "J", 3, 16, 2, 0, 0x26 }, { "K", 3, 18, 2, 0, 0x27 }, { "L", 3, 20, 2, 0, 0x28 },
+	{ ";", 3, 22, 2, 0, 0x29 }, { "'", 3, 24, 2, 0, 0x2A }, { "CAPS", 3, 26, 4, 0, 0x62 },
+	{ "HELP", 3, 30, 4, 0, 0x5F }, { "SHIFT", 4, 0, 5, 0, 0x60 }, { "Z", 4, 5, 2, 0, 0x31 },
+	{ "X", 4, 7, 2, 0, 0x32 }, { "C", 4, 9, 2, 0, 0x33 }, { "V", 4, 11, 2, 0, 0x34 }, { "B", 4, 13, 2, 0, 0x35 },
+	{ "N", 4, 15, 2, 0, 0x36 }, { "M", 4, 17, 2, 0, 0x37 }, { ",", 4, 19, 2, 0, 0x38 },
+	{ ".", 4, 21, 2, 0, 0x39 }, { "/", 4, 23, 2, 0, 0x3A }, { "SHIFT", 4, 25, 3, 0, 0x61 },
+	{ "^", 4, 28, 2, 0, 0x4C }, { "ALT", 5, 0, 3, 0, 0x64 }, { "AMIGA", 5, 3, 5, 0, 0x66 },
+	{ "SPACE", 5, 8, 10, 0, 0x40 }, { "AMIGA", 5, 18, 5, 0, 0x67 }, { "ALT", 5, 23, 3, 0, 0x65 },
+	{ "{", 5, 26, 2, 0, 0x4F }, { "~", 5, 28, 2, 0, 0x4D }, { "}", 5, 30, 2, 0, 0x4E },
+};
+static const struct OskKey numberKeys[] = {
+	{ "(", 0, 0, 3, 0, 0x5A }, { ")", 0, 3, 3, 0, 0x5B }, { "/", 0, 6, 3, 0, 0x5C }, { "*", 0, 9, 3, 0, 0x5D },
+	{ "7", 1, 0, 3, 0, 0x3D }, { "8", 1, 3, 3, 0, 0x3E }, { "9", 1, 6, 3, 0, 0x3F }, { "-", 1, 9, 3, 0, 0x4A },
+	{ "4", 2, 0, 3, 0, 0x2D }, { "5", 2, 3, 3, 0, 0x2E }, { "6", 2, 6, 3, 0, 0x2F }, { "+", 2, 9, 3, 0, 0x5E },
+	{ "1", 3, 0, 3, 0, 0x1D }, { "2", 3, 3, 3, 0, 0x1E }, { "3", 3, 6, 3, 0, 0x1F }, { "ENT", 3, 9, 3, 0, 0x43 },
+	{ "0", 4, 0, 3, 0, 0x0F }, { ".", 4, 3, 3, 0, 0x3C },
+};
+static const struct OskPage keyboardPage = { "KEYBOARD", keyboardKeys, sizeof(keyboardKeys) / sizeof(*keyboardKeys) };
+static const struct OskPage numberPage = { "NUMBER PAD", numberKeys, sizeof(numberKeys) / sizeof(*numberKeys) };
+
+static const struct {
+	unsigned id;
+	uint8_t line;
+	const char* name;
+} stick[] = {
+	{ RETRO_DEVICE_ID_JOYPAD_UP, AMI_UP, "Up" }, { RETRO_DEVICE_ID_JOYPAD_DOWN, AMI_DOWN, "Down" },
+	{ RETRO_DEVICE_ID_JOYPAD_LEFT, AMI_LEFT, "Left" }, { RETRO_DEVICE_ID_JOYPAD_RIGHT, AMI_RIGHT, "Right" },
+	{ RETRO_DEVICE_ID_JOYPAD_A, AMI_FIRE, "Fire" }, { RETRO_DEVICE_ID_JOYPAD_B, AMI_SECOND, "Fire 2" },
+};
+enum { STICK = sizeof(stick) / sizeof(*stick) };
+
+static void giveDescriptors(void) {
+	static const struct OskPage* const pages[] = { &keyboardPage, &numberPage };
+	oskUse(pages, oskWanted ? 2 : 0);
+	static struct retro_input_descriptor d[2 * STICK + BUTTONS + 6];
+	static char names[BUTTONS][24];
+	unsigned n = 0;
+	for (unsigned port = 0; port < 2; port++) {
+		for (int i = 0; i < STICK; i++) {
+			d[n++] = (struct retro_input_descriptor) { port, RETRO_DEVICE_JOYPAD, 0, stick[i].id, stick[i].name };
+		}
+	}
+	for (int i = 0; i < BUTTONS; i++) {
+		for (const struct KeysName* k = keyNames; k->name; k++) {
+			if (k->key == buttonKeys[i]) {
+				snprintf(names[i], sizeof(names[i]), "Key: %s", k->name);
+				d[n++] = (struct retro_input_descriptor) { 0, RETRO_DEVICE_JOYPAD, 0, buttons[i].id, names[i] };
+			}
+		}
+	}
+	d[n++] = (struct retro_input_descriptor) { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_R2, "Left Mouse Button" };
+	d[n++] = (struct retro_input_descriptor) { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_L2, "Right Mouse Button" };
+	if (stickMouse) {
+		d[n++] = (struct retro_input_descriptor) { 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_X, "Mouse X" };
+		d[n++] = (struct retro_input_descriptor) { 0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, RETRO_DEVICE_ID_ANALOG_Y, "Mouse Y" };
+	}
+	if (oskHas()) {
+		d[n++] = (struct retro_input_descriptor) { 0, RETRO_DEVICE_JOYPAD, 0, RETRO_DEVICE_ID_JOYPAD_SELECT, "On-Screen Keyboard" };
+	}
+	d[n] = (struct retro_input_descriptor) { 0 };
+	environ_cb(RETRO_ENVIRONMENT_SET_INPUT_DESCRIPTORS, d);
+}
+
+static void readOptions(void) {
+	optionsRefresh(environ_cb);
+	ami.input.port = optionIs(environ_cb, "arq_ami_port1", "mouse") ? AMI_PORT_MOUSE :
+		optionIs(environ_cb, "arq_ami_port1", "joystick") ? AMI_PORT_JOYSTICK : AMI_PORT_AUTO;
+	stickMouse = !optionIs(environ_cb, "arq_ami_mouse_stick", "disabled");
+	oskWanted = !optionIs(environ_cb, "arq_ami_osk", "disabled");
+	const char* const speed = optionValue(environ_cb, "arq_ami_mouse_speed");
+	mouseSpeed = speed && atoi(speed) > 0 ? atoi(speed) : 100;
+	for (int i = 0; i < BUTTONS; i++) {
+		buttonKeys[i] = keysOption(environ_cb, buttons[i].option, keyNames, buttons[i].key);
+	}
+	giveDescriptors();
+}
+
+static void press(int key) { ami.input.keys[key >> 3] |= (uint8_t) (1u << (key & 7)); }
+static void pressOsk(const struct OskKey* key) { press((int) key->code); }
+
+// A move at the speed asked for; the smallest still moves it
+static int atSpeed(int move) {
+	int const v = move * mouseSpeed / 100;
+	return v ? v : (move > 0) - (move < 0);
+}
+
+// The stick's, up to 10 counts a frame: finer near the middle
+static int stickMove(unsigned axis) {
+	int const v = input_state_cb(0, RETRO_DEVICE_ANALOG, RETRO_DEVICE_INDEX_ANALOG_RIGHT, axis) / 328;   // to 100
+	int const past = v > 15 ? v - 15 : v < -15 ? v + 15 : 0;
+	return past ? past * abs(past) * 10 / (85 * 85) + (past > 0 ? 1 : -1) : 0;
+}
+
+static void readInput(void) {
+	memset(ami.input.keys, 0, sizeof(ami.input.keys));
+	keysRead(input_state_cb, heldKeys, press);
+	bool pads[2][16];
+	for (unsigned port = 0; port < 2; port++) {
+		for (unsigned id = 0; id < 16; id++) {
+			pads[port][id] = input_state_cb(port, RETRO_DEVICE_JOYPAD, 0, id);
+		}
+	}
+	if (oskHas()) {
+		const bool* const p = pads[0];
+		unsigned held = p[RETRO_DEVICE_ID_JOYPAD_SELECT] ? OSK_TOGGLE | OSK_HOLDING : 0u;
+		if (oskTakesPad()) {
+			held |= (p[RETRO_DEVICE_ID_JOYPAD_UP] ? OSK_UP : 0u) | (p[RETRO_DEVICE_ID_JOYPAD_DOWN] ? OSK_DOWN : 0u) |
+				(p[RETRO_DEVICE_ID_JOYPAD_LEFT] ? OSK_LEFT : 0u) | (p[RETRO_DEVICE_ID_JOYPAD_RIGHT] ? OSK_RIGHT : 0u) |
+				(p[RETRO_DEVICE_ID_JOYPAD_A] || p[RETRO_DEVICE_ID_JOYPAD_B] ? OSK_PRESS : 0u) |
+				(p[RETRO_DEVICE_ID_JOYPAD_Y] ? OSK_LATCH : 0u) | (p[RETRO_DEVICE_ID_JOYPAD_L] ? OSK_PREVIOUS : 0u) |
+				(p[RETRO_DEVICE_ID_JOYPAD_R] ? OSK_NEXT : 0u);
+		}
+		oskUpdate(held);
+		oskForEachDown(pressOsk);
+	}
+	if (oskTakesPad()) {
+		memset(pads[0], 0, sizeof(pads[0]));
+	}
+	// Controller 1 is the joystick in port 2, and controller 2 the one in the mouse's
+	for (unsigned port = 0; port < 2; port++) {
+		uint8_t lines = 0;
+		for (int i = 0; i < STICK; i++) {
+			lines |= pads[port][stick[i].id] ? stick[i].line : 0;
+		}
+		ami.input.lines[!port] = lines;
+	}
+	for (int i = 0; i < BUTTONS; i++) {
+		if (buttonKeys[i] >= 0 && pads[0][buttons[i].id]) {
+			press(buttonKeys[i]);
+		}
+	}
+	bool const left = pads[0][RETRO_DEVICE_ID_JOYPAD_R2] || input_state_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_LEFT);
+	bool const right = pads[0][RETRO_DEVICE_ID_JOYPAD_L2] || input_state_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_RIGHT);
+	bool const middle = input_state_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_MIDDLE);
+	ami.input.lines[0] |= (uint8_t) ((left ? AMI_FIRE : 0) | (right ? AMI_SECOND : 0) | (middle ? AMI_THIRD : 0));
+	bool const byStick = stickMouse && !oskTakesPad();
+	ami.input.mouseX = atSpeed(input_state_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_X) + (byStick ? stickMove(RETRO_DEVICE_ID_ANALOG_X) : 0));
+	ami.input.mouseY = atSpeed(input_state_cb(0, RETRO_DEVICE_MOUSE, 0, RETRO_DEVICE_ID_MOUSE_Y) + (byStick ? stickMove(RETRO_DEVICE_ID_ANALOG_Y) : 0));
+}
+
+// The keyboard is drawn at half the picture's size each way, and only what it changes is put back
+static void drawKeyboard(void) {
+	enum { WIDTH = AMI_WIDTH / 2, HEIGHT = AMI_HEIGHT / 2 };
+	static uint16_t small[WIDTH * HEIGHT], before[WIDTH * HEIGHT];
+	memcpy(shown, ami.picture, sizeof(shown));
+	unsigned const height = pictureHeight() / 2;
+	for (unsigned y = 0; y < height; y++) {
+		for (unsigned x = 0; x < WIDTH; x++) {
+			uint32_t const c = ami.picture[y * 2 * AMI_WIDTH + x * 2];
+			small[y * WIDTH + x] = (uint16_t) ((c >> 8 & 0xF800) | (c >> 5 & 0x7E0) | (c >> 3 & 31));
+		}
+	}
+	memcpy(before, small, sizeof(small));
+	oskDraw(small, WIDTH, WIDTH, height);
+	for (unsigned y = 0; y < height; y++) {
+		for (unsigned x = 0; x < WIDTH; x++) {
+			uint32_t const c = small[y * WIDTH + x];
+			if (c != before[y * WIDTH + x]) {
+				uint32_t* const p = &shown[y * 2 * AMI_WIDTH + x * 2];
+				p[0] = p[1] = p[AMI_WIDTH] = p[AMI_WIDTH + 1] = (c >> 11) * 255 / 31 << 16 | (c >> 5 & 63) * 255 / 63 << 8 | (c & 31) * 255 / 31;
+			}
+		}
+	}
+}
 
 // --- The frontend
 
@@ -50,6 +304,7 @@ void retro_set_environment(retro_environment_t cb) {
 	bool noGame = true;  // (a computer starts without a disk)
 	cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &noGame);
 	arqVfsSetup(cb);
+	keysOptions(optionDefinitions, "arq_ami_key_", keyNames);
 	optionsGive(cb, &options);
 	struct retro_log_callback log;
 	logger = cb(RETRO_ENVIRONMENT_GET_LOG_INTERFACE, &log) ? log.log : NULL;
@@ -74,8 +329,6 @@ void retro_get_system_info(struct retro_system_info* info) {
 	info->block_extract = false;
 }
 
-static unsigned pictureHeight(void) { return ami.ntsc ? 2 * 240 : AMI_HEIGHT; }
-
 void retro_get_system_av_info(struct retro_system_av_info* info) {
 	memset(info, 0, sizeof(*info));
 	info->geometry.base_width = info->geometry.max_width = AMI_WIDTH;
@@ -94,11 +347,15 @@ void retro_run(void) {
 	input_poll_cb();
 	bool updated = false;
 	if (environ_cb(RETRO_ENVIRONMENT_GET_VARIABLE_UPDATE, &updated) && updated) {
-		optionsRefresh(environ_cb);
+		readOptions();
 	}
+	readInput();
 	amiRunFrame(&ami);
 	audio_batch_cb(ami.samples, (size_t) ami.soundFrames);
-	video_cb(ami.picture, AMI_WIDTH, pictureHeight(), AMI_WIDTH * sizeof(uint32_t));
+	if (oskOpen()) {
+		drawKeyboard();
+	}
+	video_cb(oskOpen() ? shown : ami.picture, AMI_WIDTH, pictureHeight(), AMI_WIDTH * sizeof(uint32_t));
 }
 
 // --- The Kickstart, by its CRC-32 whatever the file is called
@@ -212,6 +469,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	amiInsert(&ami, 0, disk);
 	amiPower(&ami);
 	loaded = true;
+	readOptions();
 	bool yes = true;
 	environ_cb(RETRO_ENVIRONMENT_SET_SUPPORT_ACHIEVEMENTS, &yes);
 	return true;
@@ -241,9 +499,23 @@ void retro_reset(void) {
 	}
 }
 
-size_t retro_serialize_size(void) { return loaded ? amiStateSize(&ami) : 0; }
-bool retro_serialize(void* data, size_t size) { return loaded && size >= amiStateSize(&ami) && amiSaveState(&ami, data); }
-bool retro_unserialize(const void* data, size_t size) { return loaded && amiLoadState(&ami, data, size); }
+size_t retro_serialize_size(void) { return loaded ? amiStateSize(&ami) + OSK_STATE_SIZE : 0; }
+
+bool retro_serialize(void* data, size_t size) {
+	if (!loaded || size < retro_serialize_size() || !amiSaveState(&ami, data)) {
+		return false;
+	}
+	oskSave((uint8_t*) data + amiStateSize(&ami));
+	return true;
+}
+
+bool retro_unserialize(const void* data, size_t size) {
+	if (!loaded || size < retro_serialize_size() || !amiLoadState(&ami, data, amiStateSize(&ami))) {
+		return false;
+	}
+	oskLoad((const uint8_t*) data + amiStateSize(&ami), OSK_STATE_SIZE);
+	return true;
+}
 
 void retro_cheat_reset(void) {}
 void retro_cheat_set(unsigned index, bool enabled, const char* code) {

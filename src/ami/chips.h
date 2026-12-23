@@ -45,6 +45,15 @@ struct AmiDrive {
 	uint32_t speed;                     // colour clocks since the motor started, up to full speed
 };
 
+struct AmiKeyboard {
+	uint64_t next;                   // the colour clock of its next step
+	uint8_t known[16];               // the keys it has told of, a bit each
+	uint8_t queue[10], queued;
+	uint8_t state, step, sending, bits, last;
+	uint8_t again;                   // what's to be sent again once it's back in step
+	uint8_t starting, caps, shaken;  // shaken: the Amiga has pulled the line low
+};
+
 struct AmiChips {
 	uint64_t clock;                  // colour clocks gone by since power
 	uint16_t v, h;                   // the beam: the colour clock that's next
@@ -86,6 +95,8 @@ struct AmiChips {
 	struct AmiDrive drive[4];
 	uint8_t selected;                // the drive that's reading, or 4
 	uint8_t headCylinder, headSide;  // where its head was put
+	struct AmiKeyboard keyboard;
+	uint8_t stick;                   // port 1 has a joystick in it, not the mouse
 	uint64_t ciaCheck, ciaAt;        // when the CIAs need looking at, and the E cycles they've run
 };
 
@@ -100,7 +111,15 @@ void chipsWrite(struct Ami* ami, uint32_t reg, uint16_t data);
 void ciasRun(struct Ami* ami);                       // to the present
 uint8_t ciasRead(struct Ami* ami, int which, unsigned reg);
 void ciasWrite(struct Ami* ami, int which, unsigned reg, uint8_t data);
+void chipsInput(struct Ami* ami);                    // takes a frame's input
 void chipsLoaded(struct Ami* ami);                   // makes a loaded state safe
 void chipsDiskChanged(struct Ami* ami, int drive);
+
+// The keyboard (keyboard.c)
+void keyboardPower(struct Ami* ami);
+void keyboardFrame(struct Ami* ami);
+void keyboardRun(struct Ami* ami);                   // to the present, from ciasRun
+void keyboardLine(struct Ami* ami);                  // CIA A's serial port was written to
+void keyboardLoaded(struct Ami* ami);
 
 #endif

@@ -29,7 +29,7 @@ if(NOT EXISTS ${CMAKE_CURRENT_SOURCE_DIR}/arqulators/CMakeLists.txt)
 endif()
 add_subdirectory(arqulators)
 
-add_library(arq_ami STATIC src/ami/ami.c src/ami/chips.c src/ami/cpu.c)
+add_library(arq_ami STATIC src/ami/ami.c src/ami/chips.c src/ami/keyboard.c src/ami/cpu.c)
 target_include_directories(arq_ami PUBLIC src)
 target_link_libraries(arq_ami PUBLIC arqulators-m68k arqulators-cia arqulators-floppy arqulators-common)
 target_compile_options(arq_ami PRIVATE -O3 -falign-functions=64)

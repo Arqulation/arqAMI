@@ -7,7 +7,9 @@
 // and of the memory, and the 68000's PC. In the environment:
 //   NTSC=1      a 60 Hz machine
 //   FRAMES=1    a line a frame: its number, its picture's CRC-32 and the PC
-//   DUMP=file  the chip memory and then the slow, at the end
+//   INPUT="300+k40 310-k40 400+b16"  what is pressed and let go, and at which frame: a key (its raw code in
+//               hexadecimal), port 1's lines (a) or port 2's (b), or the mouse moving right (x) or down (y)
+//   DUMP=file   the chip memory and then the slow, at the end
 //   STATES=1    saves and loads a state every 10 frames, through a machine filled with other bytes
 #include "ami/ami.h"
 
@@ -50,6 +52,29 @@ static void writePicture(const char* path) {
 	fclose(f);
 }
 
+static void giveInput(const char* p, int frame) {
+	int at, used;
+	char sign, what;
+	while (p && sscanf(p, " %d%c%c%n", &at, &sign, &what, &used) == 3) {
+		p += used;
+		char* end;
+		int const n = (int) strtol(p, &end, what == 'k' ? 16 : 10);
+		p = end;
+		bool const down = sign == '+';
+		if (at != frame) {
+			continue;
+		}
+		if (what == 'k') {
+			uint8_t const bit = (uint8_t) (1 << (n & 7));
+			ami.input.keys[n >> 3 & 15] = (uint8_t) (down ? ami.input.keys[n >> 3 & 15] | bit : ami.input.keys[n >> 3 & 15] & ~bit);
+		} else if (what == 'a' || what == 'b') {
+			ami.input.lines[what == 'b'] = (uint8_t) (down ? n : 0);
+		} else {
+			*(what == 'x' ? &ami.input.mouseX : &ami.input.mouseY) = down ? n : 0;
+		}
+	}
+}
+
 int main(int argc, char** argv) {
 	if (argc < 4) {
 		fprintf(stderr, "amirun <kickstart> <disk.adf or -> <frames> [picture.ppm]\n");
@@ -79,6 +104,7 @@ int main(int argc, char** argv) {
 	uLong pictures = crc32(0, NULL, 0), last = 0;
 	int const frames = atoi(argv[3]);
 	for (int frame = 0; frame < frames; frame++) {
+		giveInput(getenv("INPUT"), frame);
 		if (states && frame % 10 == 9) {
 			amiSaveState(&ami, state);
 			memset(&ami.m, 0xA5, sizeof(ami.m));

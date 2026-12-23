@@ -25,6 +25,17 @@ enum {
 	AMI_DRIVES = 4, AMI_SOUND_MOST = 2048,
 };
 
+// A port's lines, for a joystick or the mouse: FIRE is the mouse's left button and SECOND its right
+enum { AMI_UP = 1, AMI_DOWN = 2, AMI_LEFT = 4, AMI_RIGHT = 8, AMI_FIRE = 16, AMI_SECOND = 32, AMI_THIRD = 64 };
+enum AmiPort { AMI_PORT_AUTO, AMI_PORT_MOUSE, AMI_PORT_JOYSTICK };   // what's in port 1; auto: the one last used
+
+struct AmiInput {
+	uint8_t keys[16];            // a bit for each key held, by its raw code
+	uint8_t lines[2];            // port 1's, the mouse's, and port 2's, the joystick's
+	int mouseX, mouseY;          // how far it moved, right and down
+	enum AmiPort port;
+};
+
 struct AmiModelInfo {
 	const char* key;        // the option's value
 	const char* name;
@@ -41,6 +52,7 @@ struct Ami {
 	uint32_t romCrc;             // of the file, or of half of it when it's the same twice
 	struct ArqDisk* disks[AMI_DRIVES];
 	int drives;                  // how many are plugged in
+	struct AmiInput input;       // set before each frame
 
 	// What a save state holds. Nothing in it points outside.
 	struct AmiState {
