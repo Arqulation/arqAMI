@@ -73,6 +73,8 @@ struct AmiChips {
 	// Denise
 	uint16_t con0, con1, con2, planes[6], shift[6];
 	uint8_t planesNew;               // a bit for the odd ones and one for the even, until they're loaded
+	uint16_t planesOnWay[6], planesHeld[6];   // all of them as the first plane's was fetched, and as they got to Denise
+	uint8_t planesTrip;              // the colour clocks until they get there
 	uint8_t windowOn;
 	uint16_t color[32], held;        // held: hold-and-modify's last colour
 	uint16_t clxcon, clxdat;

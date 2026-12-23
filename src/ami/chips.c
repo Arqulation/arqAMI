@@ -14,6 +14,7 @@ enum { INT_TBE = 1, INT_DISK = 2, INT_SOFT = 4, INT_PORTS = 8, INT_COPPER = 16, 
 	INT_SYNC = 0x1000, INT_EXTER = 0x2000, INT_MASTER = 0x4000 };
 enum { COP_OFF, COP_FIRST, COP_SECOND, COP_IDLE, COP_WAIT, COP_SKIP };
 enum { NO_DRIVE = 4, SPIN_UP = 1700000 };   // (the motor's half a second)
+enum { SLOTS_AHEAD = 2 };   // how far the DMA's own slots, by their numbers in the manual, are ahead of c->h
 enum { INT_DELAY = 5 };   // the colour clocks from a slot that asks for an interrupt to the 68000 seeing it
 enum { FIRST_CLOCK = 0x33, WRAP_CLOCK = 12 };   // the picture's first colour clock, and where a line's last ones end
 
@@ -472,11 +473,11 @@ static void dot(struct AmiChips* c, uint32_t x, uint32_t* out) {
 	bool const high = c->con0 & 0x8000;
 	unsigned const at = (x - 1) & (high ? 7 : 15), late = high ? 7 : 15;
 	if (c->planesNew & 1 && at == (c->con1 & late)) {
-		c->shift[0] = c->planes[0], c->shift[2] = c->planes[2], c->shift[4] = c->planes[4];
+		c->shift[0] = c->planesHeld[0], c->shift[2] = c->planesHeld[2], c->shift[4] = c->planesHeld[4];
 		c->planesNew &= 2;
 	}
 	if (c->planesNew & 2 && at == (c->con1 >> 4 & late)) {
-		c->shift[1] = c->planes[1], c->shift[3] = c->planes[3], c->shift[5] = c->planes[5];
+		c->shift[1] = c->planesHeld[1], c->shift[3] = c->planesHeld[3], c->shift[5] = c->planesHeld[5];
 		c->planesNew &= 1;
 	}
 	// The sprites
@@ -568,6 +569,10 @@ static uint32_t* pictureLine(struct Ami* a, uint32_t line) {
 
 static void denise(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
+	if (c->planesTrip && !--c->planesTrip) {
+		memcpy(c->planesHeld, c->planesOnWay, sizeof(c->planesHeld));
+		c->planesNew = 3;
+	}
 	bool const wrapped = c->h < WRAP_CLOCK;
 	uint32_t const h = wrapped ? c->h + AMI_LINE_CLOCKS : c->h;
 	uint32_t* line = NULL;
@@ -591,23 +596,27 @@ static void denise(struct Ami* a) {
 
 // --- Bitplanes and sprites
 
-static void planesFetched(struct AmiChips* c) { c->planesNew = 3; }
+// Writing the first plane's word has Denise take all of them at once, so what's fetched next can't change them
+static void planesFetched(struct AmiChips* c) {
+	memcpy(c->planesHeld, c->planes, sizeof(c->planesHeld));
+	c->planesNew = 3;
+}
 
-static bool planeSlot(struct Ami* a) {
+static bool planeSlot(struct Ami* a, uint16_t h) {
 	struct AmiChips* const c = &a->m.chips;
-	if (c->h == 0 || c->h == 0xE0) {
+	if (h == 0 || h == 0xE0) {
 		c->fetching = c->fetchLast = 0;
 	}
 	if (!c->fetching) {
 		uint16_t const start = c->fetchStart < 0x18 ? 0x18 : c->fetchStart & 0xFC;
-		if (c->h != start || !c->windowOpen || !dma(c, DMA_PLANES)) {
+		if (h != start || !c->windowOpen || !dma(c, DMA_PLANES)) {
 			return false;
 		}
 		c->fetching = 1;
 		c->fetchAt = c->fetchLast = 0;
 	}
 	uint16_t const stop = c->fetchStop > 0xD8 ? 0xD8 : c->fetchStop & 0xFC;
-	if (!c->fetchAt && c->h >= stop) {
+	if (!c->fetchAt && h >= stop) {
 		c->fetchLast = 1;
 	}
 	static const uint8_t low[8] = { 0, 4, 6, 2, 0, 3, 5, 1 }, high[8] = { 4, 2, 3, 1, 4, 2, 3, 1 };
@@ -629,7 +638,8 @@ static bool planeSlot(struct Ami* a) {
 		*p += (uint32_t) (int32_t) c->planeModulo[!(plane & 1)];
 	}
 	if (plane == 1) {
-		planesFetched(c);
+		memcpy(c->planesOnWay, c->planes, sizeof(c->planesOnWay));
+		c->planesTrip = SLOTS_AHEAD + 1;
 	}
 	return true;
 }
@@ -643,9 +653,9 @@ static void spriteWrite(struct AmiSprite* s, unsigned reg, uint16_t data) {
 	}
 }
 
-static bool spriteSlot(struct Ami* a) {
+static bool spriteSlot(struct Ami* a, uint16_t h) {
 	struct AmiChips* const c = &a->m.chips;
-	unsigned const at = (c->h - 0x15u) >> 1, second = at & 1;
+	unsigned const at = (h - 0x15u) >> 1, second = at & 1;
 	struct AmiSprite* const s = &c->sprite[at >> 1];
 	uint16_t const first = a->ntsc ? 20 : 25;
 	if (c->v < first) {
@@ -766,6 +776,9 @@ static void loadB(struct AmiBlitter* b, uint16_t data) {
 	b->oldB = data;
 }
 
+// A copy that uses A, or only D, starts a clock sooner than others, and takes one more before its last word goes out
+static bool blitEarly(const struct AmiBlitter* b) { return b->con0 & 0x800 || !(b->con0 & 0x600); }
+
 static void blitStart(struct AmiChips* c, uint16_t size) {
 	struct AmiBlitter* const b = &c->blit;
 	b->width = size & 63 ? size & 63 : 64;
@@ -773,7 +786,7 @@ static void blitStart(struct AmiChips* c, uint16_t size) {
 	b->x = b->y = b->step = b->hasResult = b->ending = b->starved = 0;
 	b->oldA = b->oldB = 0;
 	b->busy = b->zero = 1;
-	b->wait = 2;
+	b->wait = b->con1 & 1 || !blitEarly(b) ? 2 : 1;
 	b->dot = 0;
 	b->fillCarry = b->con1 >> 2 & 1;
 }
@@ -815,7 +828,7 @@ static void blitWord(struct AmiBlitter* b) {
 	if (++b->x == b->width) {
 		b->x = 0;
 		b->fillCarry = b->con1 >> 2 & 1;
-		b->ending = ++b->y == b->height;
+		b->ending = ++b->y < b->height ? 0 : blitEarly(b) ? 1 : 2;
 	}
 }
 
@@ -843,15 +856,22 @@ static void lineStep(struct AmiBlitter* b) {
 	b->con1 = (uint16_t) ((con & 0x0FBF) | (b->pointer[0] & 0x8000 ? 0x40 : 0) | ((con & 0xF000) - 0x1000));
 }
 
+// A dot takes four clocks, with a slot for C and one for D, or six when B is used, which takes two more. None of them
+// is taken for a channel that's off, D goes with C, and A never needs one. As in a copy, a clock that needs no slot
+// still waits for one the DMA has left. (The slots are as an A500's pictures have them. What B fetches isn't used)
 static bool lineSlot(struct Ami* a, struct AmiBlitter* b, bool taken) {
-	// Four clocks a dot: C comes in in the second and D goes out in the fourth
-	bool const bus = b->step & 1;
-	if (bus && taken) {
+	if (taken) {
 		return false;
 	}
-	if (b->step == 1) {
-		b->data[2] = b->con0 & 0x200 ? fetch(a, b->pointer[2]) : b->data[2];
-	} else if (b->step == 2) {
+	bool const useB = b->con0 & 0x400, useC = b->con0 & 0x200;
+	const char* const sequence = useB ? "BC-BD-" : "C-D-";
+	char const slot = sequence[b->step];
+	bool used = false;
+	if (slot == 'B') {
+		used = true;
+	} else if (slot == 'C') {
+		used = useC;
+		b->data[2] = useC ? fetch(a, b->pointer[2]) : b->data[2];
 		uint16_t x = (uint16_t) ((b->data[0] & b->firstMask) >> (b->con0 >> 12));
 		if (b->con1 & 2 && b->dot) {
 			x = 0;
@@ -860,16 +880,19 @@ static bool lineSlot(struct Ami* a, struct AmiBlitter* b, bool taken) {
 		uint16_t const y = b->data[1] >> (b->con1 >> 12) & 1 ? 0xFFFF : 0;
 		b->result = minterms((uint8_t) b->con0, x, y, b->data[2]);
 		b->zero &= !b->result;
-	} else if (b->step == 3) {
-		if (b->con0 & 0x200) {
+	} else if (slot == 'D') {
+		used = useC;
+		if (useC) {
 			store(a, b->y ? b->pointer[2] : b->pointer[3], b->result);
 		}
 		lineStep(b);
 		b->pointer[3] = b->pointer[2];
+	}
+	if (!sequence[++b->step]) {
+		b->step = 0;
 		b->busy = ++b->y < b->height;
 	}
-	b->step = (b->step + 1) & 3;
-	return bus;
+	return used;
 }
 
 static bool blitSlot(struct Ami* a, bool taken) {
@@ -902,10 +925,10 @@ static bool blitSlot(struct Ami* a, bool taken) {
 		// (Filling takes a clock more where C leaves none for it)
 		bool const more = b->con1 & 0x18 && (use & 3) == 1;
 		char const slot = sequence[b->step] ? sequence[b->step] : '-';
+		if (taken) {
+			return false;   // (even a clock that needs no slot waits for one the DMA has left)
+		}
 		if (slot != '-' && !(slot == 'D' && !b->hasResult)) {
-			if (taken) {
-				return false;
-			}
 			used = true;
 			if (slot == 'D') {
 				store(a, b->resultAt, b->result);
@@ -970,7 +993,7 @@ static bool clockRun(struct Ami* a, bool cpu) {
 	}
 	denise(a);
 	bool taken = false;
-	uint16_t const h = c->h;
+	uint16_t const h = (uint16_t) ((c->h + SLOTS_AHEAD) % AMI_LINE_CLOCKS);
 	if (h & 1 && h < 0x35) {
 		if (h <= 5) {
 			taken = true;   // refresh, whose fourth is at the end of the line
@@ -990,9 +1013,9 @@ static bool clockRun(struct Ami* a, bool cpu) {
 	} else if (h == 0xE2) {
 		taken = true;
 	}
-	taken |= planeSlot(a);
+	taken |= planeSlot(a, h);
 	if (!taken && h & 1 && h >= 0x15 && h < 0x35) {
-		taken = spriteSlot(a);
+		taken = spriteSlot(a, h);
 	}
 	if (!(h & 1)) {
 		taken |= copperSlot(a, taken);
