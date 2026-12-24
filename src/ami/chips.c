@@ -12,7 +12,7 @@
 enum { DMA_SOUND = 15, DMA_DISK = 16, DMA_SPRITE = 32, DMA_BLIT = 64, DMA_COPPER = 128, DMA_PLANES = 256, DMA_ALL = 512, DMA_NASTY = 1024 };
 enum { INT_TBE = 1, INT_DISK = 2, INT_SOFT = 4, INT_PORTS = 8, INT_COPPER = 16, INT_VBLANK = 32, INT_BLIT = 64, INT_SOUND = 128, INT_RBF = 0x800,
 	INT_SYNC = 0x1000, INT_EXTER = 0x2000, INT_MASTER = 0x4000 };
-enum { COP_OFF, COP_FIRST, COP_SECOND, COP_IDLE, COP_WAIT, COP_SKIP };
+enum { COP_OFF, COP_FIRST, COP_SECOND, COP_IDLE, COP_WAIT, COP_SKIP, COP_LATE, COP_JUMP1, COP_JUMP2 };
 enum { NO_DRIVE = 4, SPIN_UP = 1700000 };   // (the motor's half a second)
 enum { SLOTS_AHEAD = 2 };   // how far the DMA's own slots, by their numbers in the manual, are ahead of c->h
 enum { INT_DELAY = 5 };   // the colour clocks from a slot that asks for an interrupt to the 68000 seeing it
@@ -1004,8 +1004,8 @@ static bool copperReached(const struct AmiChips* c) {
 }
 
 static void copperJump(struct AmiChips* c, int which) {
-	c->copPointer = c->copStart[which];
-	c->copState = COP_FIRST;
+	// (Its place is read when it can next run, so one that's changed while its DMA is off counts)
+	c->copState = which ? COP_JUMP2 : COP_JUMP1;
 	c->copSkip = 0;
 }
 
@@ -1013,9 +1013,20 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 
 static bool copperSlot(struct Ami* a, bool taken) {
 	struct AmiChips* const c = &a->m.chips;
-	// Every step of it needs the slot free, whether or not it uses the bus
-	if (!dma(c, DMA_COPPER) || taken || c->h == 0xE0) {
+	// A wait for $E0 isn't over in that slot when a bitplane had the one before (vAmigaTS's steal1 to steal3)
+	if (c->h + SLOTS_AHEAD == 0xDE && taken && c->copState == COP_WAIT && !copperReached(c)) {
+		c->copState = COP_LATE;
+	} else if (c->copState == COP_LATE) {
+		c->copState = COP_WAIT;
 		return false;
+	}
+	// Every step of it needs the slot free, whether or not it uses the bus
+	if (!dma(c, DMA_COPPER) || taken) {
+		return false;
+	}
+	if (c->copState >= COP_JUMP1) {
+		c->copPointer = c->copStart[c->copState - COP_JUMP1];
+		c->copState = COP_FIRST;
 	}
 	switch (c->copState) {
 	case COP_FIRST:
@@ -1670,6 +1681,7 @@ void chipsLoaded(struct Ami* a) {
 	c->longField &= 1;
 	c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
 	c->fetchAt &= 7;
+	c->copState = c->copState > COP_JUMP2 ? COP_OFF : c->copState;
 	// (The chips are up to a wait for the bus away from the 68000, and the CIAs a line behind)
 	uint64_t const now = a->m.clock / 2;
 	c->clock = c->clock + 1000 > now && c->clock < now + 1000 ? c->clock : now;

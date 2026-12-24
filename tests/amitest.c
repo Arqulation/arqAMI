@@ -271,6 +271,19 @@ static void copperRead(void) {
 		amiRead(&ami, 0xDFF006, 1, 1);
 	}
 	check("the copper's list, started by a read", ami.m.chips.color[0], 0xF00);
+	// Started while its DMA is off, it's the list that's set when that comes back
+	static const uint16_t other[] = { 0x0180, 0x00F0, 0xFFFF, 0xFFFE };
+	for (uint32_t i = 0; i < 4; i++) {
+		amiWrite(&ami, 0x10100 + 2 * i, other[i], 1, 1);
+	}
+	amiWrite(&ami, 0xDFF096, 0x0080, 1, 1);
+	amiWrite(&ami, 0xDFF088, 0, 1, 1);
+	amiWrite(&ami, 0xDFF082, 0x0100, 1, 1);
+	amiWrite(&ami, 0xDFF096, 0x8080, 1, 1);
+	for (int i = 0; i < 8; i++) {
+		amiRead(&ami, 0xDFF006, 1, 1);
+	}
+	check("the copper's list, set after it was started", ami.m.chips.color[0], 0x0F0);
 }
 
 int main(void) {
