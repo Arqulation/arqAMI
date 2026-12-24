@@ -61,6 +61,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_ami_region", "Region", NULL,
 		"PAL: 50 frames a second, as most Amigas and their games are. NTSC: 60. Applies on Restart.",
 		NULL, "system", { { "pal", "PAL (50 Hz)" }, { "ntsc", "NTSC (60 Hz)" }, { NULL, NULL } }, "pal" },
+	{ "arq_ami_drives", "Floppy Drives", NULL,
+		"More drives hold the game's next disks, for games that look for them there. Each takes some memory, and a few "
+		"games won't start with more than one. Applies on Restart.",
+		NULL, "system", { { "1", "1" }, { "2", "2" }, { "3", "3" }, { "4", "4" }, { NULL, NULL } }, "1" },
 	{ "arq_ami_port1", "Amiga Port 1", NULL,
 		"What's in the mouse's port. Auto: the mouse, until controller 2 is used as a joystick there. Controller 1 "
 		"is always the joystick in port 2, where most games want it.",
@@ -92,6 +96,11 @@ static struct retro_core_option_v2_category categories[] = {
 	{ NULL, NULL, NULL },
 };
 static struct retro_core_options_v2 options = { categories, optionDefinitions };
+
+static int drives(void) {
+	const char* const value = optionValue(environ_cb, "arq_ami_drives");
+	return value && value[0] >= '1' && value[0] <= '4' ? value[0] - '0' : 1;
+}
 
 static unsigned pictureHeight(void) { return ami.ntsc ? 2 * 240 : AMI_HEIGHT; }
 
@@ -354,7 +363,11 @@ void retro_run(void) {
 	}
 	readInput();
 	amiRunFrame(&ami);
-	disksFrame(ami.m.chips.drive[0].motor);
+	bool turning = false;
+	for (int i = 0; i < ami.drives; i++) {
+		turning |= ami.m.chips.drive[i].motor;
+	}
+	disksFrame(turning);
 	audio_batch_cb(ami.samples, (size_t) ami.soundFrames);
 	if (oskOpen()) {
 		drawKeyboard();
@@ -418,6 +431,10 @@ static void putDisk(struct ArqDisk* disk, unsigned side) {
 	amiInsert(&ami, 0, disk);
 }
 
+static void putMore(unsigned drive, struct ArqDisk* disk) {
+	amiInsert(&ami, (int) drive, disk);
+}
+
 // An empty disk as AmigaDOS formats it: 1760 blocks of 512 bytes, the root and the map of the free ones in the middle
 static const uint8_t* blankDisk(void) {
 	static uint8_t disk[BLANK_SIZE];
@@ -463,13 +480,15 @@ bool retro_load_game(const struct retro_game_info* game) {
 	optionsRefresh(environ_cb);
 	ami.model = AMI_A500;
 	ami.ntsc = optionIs(environ_cb, "arq_ami_region", "ntsc");
+	ami.drives = drives();
 	if (!findRom()) {
 		arqLoadError(environ_cb, logger, "arqAMI", "the %s's Kickstart 1.3 (kick34005.A500) isn't in the system folder", amiModels[ami.model].name);
 		return false;
 	}
 	if (game) {
 		struct DisksGame const how = { .extensions = DISK_EXTENSIONS, .cylinders = ARQ_DISK_CYLINDERS, .heads = 2, .insert = putDisk,
-			.blank = blankDisk(), .blankSize = BLANK_SIZE };
+			.blank = blankDisk(), .blankSize = BLANK_SIZE,
+			.more = (unsigned) ami.drives - 1, .insertMore = putMore };
 		// (An .ipf that doesn't name its machine might be the Amiga's)
 		bool const read = disksOpen(environ_cb, logger, game, &how) && ami.disks[0];
 		enum ArqDiskKind const kind = read ? arqDiskKind(ami.disks[0]) : ARQ_DISK_SECTORS;
@@ -502,6 +521,8 @@ void retro_reset(void) {
 	bool const ntsc = optionIs(environ_cb, "arq_ami_region", "ntsc");
 	bool const changed = ntsc != ami.ntsc;
 	ami.ntsc = ntsc;
+	ami.drives = drives();
+	disksDrives((unsigned) ami.drives - 1);
 	amiPower(&ami);
 	if (changed) {
 		struct retro_system_av_info info;

@@ -242,6 +242,15 @@ static void disk(void) {
 	check("a read with no disk isn't", amiRead(&ami, 0xDFF01E, 1, 1) & 2, 0);
 	frames(1);
 	check("and reads nothing, up to its end", amiRead(&ami, 0xDFF01E, 1, 1) & 2 && !amiRead(&ami, TO, 1, 1) && !amiRead(&ami, TO + 94, 1, 1), 1);
+	// Another drive, with its motor off, says what it is by the ready line; one that isn't there doesn't
+	ami.drives = 2;
+	amiWrite(&ami, 0xBFD100, 0xFF00, 1, 0);
+	amiWrite(&ami, 0xBFD100, 0xEF00, 1, 0);
+	check("the second drive is there", amiRead(&ami, 0xBFE000, 0, 1) & 0x20, 0);
+	amiWrite(&ami, 0xBFD100, 0xFF00, 1, 0);
+	amiWrite(&ami, 0xBFD100, 0xDF00, 1, 0);
+	check("a third isn't", amiRead(&ami, 0xBFE000, 0, 1) & 0x20, 0x20);
+	ami.drives = 1;
 	free(state);
 }
 

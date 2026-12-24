@@ -103,7 +103,8 @@ static uint8_t driveLines(const struct Ami* a) {
 		if (port >> (3 + i) & 1) {
 			continue;
 		}
-		lines &= d->motor && d->speed >= SPIN_UP && a->disks[i] ? (uint8_t) ~0x20 : 0xFF;
+		// (With its motor off, one outside the machine says what it is there: 32 bits, all set for this kind)
+		lines &= (d->motor ? d->speed >= SPIN_UP && a->disks[i] : i > 0) ? (uint8_t) ~0x20 : 0xFF;
 		lines &= d->cylinder ? 0xFF : (uint8_t) ~0x10;
 		// (No disk is write-protected: what's written is kept apart from the image)
 		lines &= d->changed || !a->disks[i] ? (uint8_t) ~0x04 : 0xFF;

@@ -29,7 +29,7 @@ every game of its kind starts and answers input.
   - [x] Sound
 - [ ] Speed: only what changes worked out for each colour clock
 - [x] Writing to disks, what's written kept beside the saves
-- [ ] Four drives (one works: stepping, motor, index, ready and disk-change lines)
+- [x] Four drives, each past the first with the game's next disk in it
 - [x] Joysticks, mouse, keyboard, the on-screen keyboard (arqZ80's, shared)
 - [x] Disk swapping and playlists (arqMSX's, shared)
 - [ ] The machine a game needs, by a table of hashes

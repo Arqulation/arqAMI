@@ -98,6 +98,13 @@ int main(int argc, char** argv) {
 		}
 		amiInsert(&ami, 0, disk);
 	}
+	// DISKS=file,file…: the drives after the first, "-" for an empty one
+	ami.drives = 1;
+	for (char* name = getenv("DISKS") ? strtok(getenv("DISKS"), ",") : NULL; name && ami.drives < AMI_DRIVES; name = strtok(NULL, ",")) {
+		data = strcmp(name, "-") ? readFile(name, &size) : NULL;
+		amiInsert(&ami, ami.drives++, data ? arqDiskOpen(data, size) : NULL);
+		free(data);
+	}
 	ami.ntsc = getenv("NTSC") != NULL;
 	bool const eachFrame = getenv("FRAMES") != NULL, states = getenv("STATES") != NULL, unhashed = getenv("NOHASH") != NULL;
 	amiPower(&ami);
@@ -138,7 +145,11 @@ int main(int argc, char** argv) {
 	if (argc > 4) {
 		writePicture(argv[4]);
 	}
-	amiInsert(&ami, 0, NULL);
+	for (int i = 0; i < ami.drives; i++) {
+		struct ArqDisk* const disk = ami.disks[i];
+		amiInsert(&ami, i, NULL);
+		arqDiskClose(disk);
+	}
 	free(state);
 	return 0;
 }
