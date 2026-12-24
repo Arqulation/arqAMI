@@ -335,6 +335,19 @@ static void eventCounts(void) {
 	}
 }
 
+// The motor's line as a drive is selected: low before the write, after it, both or neither
+static void motorLine(void) {
+	static const struct { uint8_t before, with; bool on; } cases[] = { { 0x7F, 0x77, 1 }, { 0x7F, 0xF7, 1 }, { 0xFF, 0x77, 1 }, { 0xFF, 0xF7, 0 } };
+	for (int i = 0; i < 4; i++) {
+		amiPower(&ami);
+		amiWrite(&ami, 0xBFD300, 0xFF00, 1, 0);
+		amiWrite(&ami, 0xBFD100, 0xFF00, 1, 0);
+		amiWrite(&ami, 0xBFD100, (uint16_t) (cases[i].before << 8), 1, 0);
+		amiWrite(&ami, 0xBFD100, (uint16_t) (cases[i].with << 8), 1, 0);
+		check("the motor", ami.m.chips.drive[0].motor, cases[i].on);
+	}
+}
+
 int main(void) {
 	static uint8_t rom[AMI_ROM_SIZE / 2];
 	static const uint16_t program[] = {
@@ -397,6 +410,7 @@ int main(void) {
 	copperRead();
 	lineEnd();
 	eventCounts();
+	motorLine();
 	ami.unexpanded = true;
 	amiPower(&ami);
 	frames(1);

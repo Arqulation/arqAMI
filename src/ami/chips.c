@@ -171,7 +171,9 @@ static void drivePort(struct Ami* a, uint8_t was, uint8_t now) {
 		struct AmiDrive* const d = &c->drive[i];
 		uint8_t const bit = (uint8_t) (8 << i);
 		if (was & bit && !(now & bit)) {
-			bool const motor = !(now & 0x80);
+			// The drive takes the motor's line as it's selected. When one write changes both, the old level is still there
+			// (one game's protection sets the line high with it and needs the motor on), and so may the new one be
+			bool const motor = !(was & now & 0x80);
 			d->speed = motor && d->motor ? d->speed : 0;
 			d->motor = motor;
 		}
