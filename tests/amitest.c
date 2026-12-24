@@ -399,6 +399,65 @@ static void deniseWrites(void) {
 }
 
 // The beam's position as each CIA's event counter goes up, which the frames of the 68000's polling blur a little
+// How long before or after an instruction's end the interrupt level it sees is, in colour clocks: two after for most,
+// as they look while making their last fetch
+static void looks(void) {
+	static const struct { uint16_t op[3]; int at; const char* name; } cases[] = {
+		{ { 0x3A84 }, 2, "move.w d4,(a5) sees interrupts" },
+		{ { 0xB94C }, 0, "cmpm.w (a4)+,(a4)+" },
+		{ { 0xB98C }, -2, "cmpm.l (a4)+,(a4)+" },
+		{ { 0x3AC4 }, 0, "move.w d4,(a5)+" },
+		{ { 0x2ADC }, 0, "move.l (a4)+,(a5)+" },
+		{ { 0x2A84 }, 0, "move.l d4,(a5)" },
+		{ { 0x2A94 }, 2, "move.l (a4),(a5)" },
+		{ { 0x2B44, 0x0010 }, 0, "move.l d4,$10(a5)" },
+		{ { 0xDB4C }, -2, "addx.w -(a4),-(a5)" },
+		{ { 0x4181 }, 3, "chk d1,d0" },
+		{ { 0x8AC4 }, 3, "divu d4,d5" },
+	};
+	for (size_t n = 0; n < sizeof(cases) / sizeof(cases[0]); n++) {
+		amiPower(&ami);
+		frames(1);
+		for (uint32_t i = 0; i < 6; i++) {
+			amiWrite(&ami, 0x400 + 2 * i, i < 3 && cases[n].op[i] ? cases[n].op[i] : 0x4E71, 1, 1);
+		}
+		struct M68000 cpu;
+		memset(&cpu, 0, sizeof(cpu));
+		cpu.r.s = 1;
+		cpu.r.i = 7;
+		cpu.r.d[0] = 1;
+		cpu.r.d[1] = cpu.r.d[4] = cpu.r.d[5] = 9;
+		cpu.r.a[4] = 0x2000;
+		cpu.r.a[5] = 0x3000;
+		cpu.r.a[7] = 0x1000;
+		cpu.r.ir = cases[n].op[0];
+		cpu.r.irc = cases[n].op[1] ? cases[n].op[1] : 0x4E71;
+		cpu.r.pc = 0x404;
+		amiCpuStateLoad((const uint8_t*) &cpu.r);
+		ami.m.clock += ami.m.clock & 2;
+		ami.m.frameEnd = ami.m.clock + 1;
+		amiCpuRun();
+		check(cases[n].name, (long long) ami.m.lookedAt - (long long) (ami.m.clock / 2), cases[n].at);
+	}
+}
+
+// Sprites against bitplanes: the odd planes' own collisions, where the even ones don't match, are for two playfields
+static void collisions(void) {
+	static const uint16_t list[] = { 0x9001, 0xFFFE, 0x0140, 0x9060, 0x0142, 0x9100, 0x0144, 0xFFFF, 0x9101, 0xFFFE, 0x0142, 0 };
+	for (int two = 0; two < 2; two++) {
+		copperList(list, 12);
+		const uint16_t set[][2] = { { 0x08E, 0x2C81 }, { 0x090, 0x2CC1 }, { 0x092, 0x38 }, { 0x094, 0xD0 }, { 0x100, (uint16_t) (0x2000 | two << 10) },
+			{ 0x098, 0x00C0 | 2 }, { 0x096, 0x8280 } };
+		for (unsigned i = 0; i < sizeof(set) / sizeof(*set); i++) {
+			amiWrite(&ami, 0xDFF000 + set[i][0], set[i][1], 1, 1);
+		}
+		frames(2);
+		amiRead(&ami, 0xDFF00E, 1, 1);
+		frames(2);
+		check(two ? "a sprite on the odd planes of two playfields" : "and of one, the even ones not matching", amiRead(&ami, 0xDFF00E, 1, 1), two ? 0x8002 : 0x8000);
+	}
+}
+
 static void eventCounts(void) {
 	amiPower(&ami);
 	frames(2);
@@ -493,6 +552,8 @@ int main(void) {
 	planeSlots();
 	copperSkip();
 	deniseWrites();
+	collisions();
+	looks();
 	eventCounts();
 	motorLine();
 	ami.unexpanded = true;

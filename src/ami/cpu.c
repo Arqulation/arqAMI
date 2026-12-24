@@ -15,9 +15,20 @@ static struct M68000 cpu;
 static struct Ami* machine;
 static jmp_buf faultJump;
 
+// The processor looks at its interrupt level as it makes an instruction's last fetch, but for the few that look
+// elsewhere (looked: this one has).
+static bool looked;
+
 static inline uint16_t fetch(uint32_t address) {
-	machine->m.lookedAt = machine->m.clock / 2 + 2;
+	if (!looked) {
+		machine->m.lookedAt = machine->m.clock / 2 + 2;
+	}
 	return amiRead(machine, address, 1, 1);
+}
+
+static inline void looks(unsigned clocks) {
+	machine->m.lookedAt = (machine->m.clock + 4 + clocks) / 2 + 2;
+	looked = true;
 }
 
 #define m68k cpu
@@ -29,6 +40,7 @@ static inline uint16_t fetch(uint32_t address) {
 #define M68K_WRITE(upper, lower, address, data) amiWrite(machine, (address), (data), (upper), (lower))
 // (TAS can't lock the chip bus, but the CPU's own two cycles go through)
 #define M68K_LOCKABLE 1
+#define M68K_LOOKS(clocks) looks(clocks)
 // (Autovectored by the board at once: a cycle like any other, 44 clocks in all)
 #define M68K_IACK(level) (machine->m.clock += 4)
 #define M68K_ADDRESS_ERROR() longjmp(faultJump, 1)
@@ -66,6 +78,7 @@ static void traced(void) {
 	bool const traps = (op & 0xFFF0) == 0x4E40 || op == 0x4E76 || (op & 0xF1C0) == 0x4180 || (op & 0xF0C0) == 0x80C0;
 	bool const setsStatus = op == 0x4E72 || op == 0x4E73 || (op & 0xFFC0) == 0x46C0 || op == 0x027C || op == 0x0A7C;
 	if (cpu.r.t || traps || (setsStatus && wasSupervisor)) {
+		looked = false;
 		m_exception(Exception_Trap, Vector_Trace, 0);
 	}
 }
@@ -74,6 +87,7 @@ void amiCpuRun(void) {
 	// An address error longjmps back here, its exception due before the next instruction.
 	setjmp(faultJump);
 	while (machine->m.clock < machine->m.frameEnd) {
+		looked = false;
 		chipsRun(machine, machine->m.clock / 2);
 		while (machine->m.irqWaiting && machine->m.lookedAt >= machine->m.irqAt[0]) {
 			irqArrives(machine);

@@ -549,7 +549,9 @@ static uint32_t rgb(uint16_t c) {
 static void collide(struct AmiChips* c, unsigned planes, unsigned sprites) {
 	uint16_t const con = c->clxcon;
 	unsigned const wrong = (planes ^ con) & con >> 6 & 0x3F;
-	bool const odd = !(wrong & 0x15), even = !(wrong & 0x2A);
+	// (With a single playfield, the odd planes don't match where the even ones don't: vAmigaTS's sprcoll8, and
+	// sprcoll8d for two)
+	bool const even = !(wrong & 0x2A), odd = !(wrong & 0x15) && (even || c->mode & 0x400);
 	unsigned pairs = 0;
 	for (int i = 0; i < 4; i++) {
 		pairs |= (sprites >> (2 * i) & 1 || (sprites >> (2 * i + 1) & 1 && con >> (12 + i) & 1)) ? 1u << i : 0;
