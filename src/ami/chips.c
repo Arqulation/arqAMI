@@ -1298,17 +1298,17 @@ static bool blitSlot(struct Ami* a, bool taken) {
 
 // --- A colour clock
 
+// When the CIAs' event counters go up: a line's, and a field's whose sync ends with a line's or half a line on
+enum { TOD_LINE = 82, TOD_WHOLE = TOD_LINE - 17, TOD_HALF = TOD_LINE + 97 };
+
 static void lineStart(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
 	denise(a);
 	c->h = c->drawn = c->drawTo = 0;
-	ciasRun(a);
-	ciaTod(&a->m.cia[1]);
 	if (++c->v >= c->fieldLines + 256u) {
 		c->v = 0;
 		c->longField = c->con0 & 4 ? !c->longField : c->longField;
 		c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
-		ciaTod(&a->m.cia[0]);
 		copperJump(c, 0);
 		raise(a, INT_VBLANK);
 	}
@@ -1317,6 +1317,24 @@ static void lineStart(struct Ami* a) {
 	for (int i = 0; i < 4; i++) {
 		c->drive[i].speed += c->drive[i].motor && c->drive[i].speed < SPIN_UP ? AMI_LINE_CLOCKS : 0;
 	}
+}
+
+// The CIAs count the ends of the sync pulses, some time after them: CIA B the lines', CIA A the fields'. vAmigaTS's
+// todcntA1, todcntB1 and toddelay1 to 3 show it for a long PAL field. The others follow from how long the pulse is, two
+// lines and a half or NTSC's three, and from a short field's starting half a line sooner
+static void eventCount(struct Ami* a, uint16_t h) {
+	const struct AmiChips* const c = &a->m.chips;
+	int const n = h == TOD_LINE;
+	if (!n) {
+		bool const half = c->longField != a->ntsc;
+		if (c->v != (a->ntsc && c->longField ? 6 : 5) || h != (half ? TOD_HALF : TOD_WHOLE)) {
+			return;
+		}
+	}
+	ciasRun(a);
+	ciaTod(&a->m.cia[n]);
+	ciasNext(a);
+	levels(a, c->clock);
 }
 
 // The display window's lines are compared all the time, so they matter as a line starts and when they're written. Like
@@ -1387,6 +1405,8 @@ static bool clockRun(struct Ami* a, bool cpu) {
 	c->clock++;
 	if (++c->h == AMI_LINE_CLOCKS) {
 		lineStart(a);
+	} else if (c->h == TOD_LINE || c->h == TOD_WHOLE || c->h == TOD_HALF) {
+		eventCount(a, c->h);
 	}
 	return granted;
 }

@@ -318,6 +318,23 @@ static void lineEnd(void) {
 	}
 }
 
+// The beam's position as each CIA's event counter goes up, which the frames of the 68000's polling blur a little
+static void eventCounts(void) {
+	amiPower(&ami);
+	frames(2);
+	uint32_t const counters[2] = { 0xBFE801, 0xBFD800 };
+	for (int n = 0; n < 2; n++) {
+		while ((amiRead(&ami, 0xDFF004, 1, 1) & 1) || amiRead(&ami, 0xDFF006, 1, 1) >> 8 != (n ? 0x40 : 2)) {
+		}
+		uint16_t const was = amiRead(&ami, counters[n], n, !n);
+		while (amiRead(&ami, counters[n], n, !n) == was) {
+		}
+		uint16_t const at = amiRead(&ami, 0xDFF006, 1, 1);
+		check(n ? "the line CIA B counts in" : "the line CIA A counts in", at >> 8, n ? 0x40 : 5);
+		check("and where", (at & 0xFF) >= (n ? 82 : 179) && (at & 0xFF) < (n ? 82 : 179) + 20, 1);
+	}
+}
+
 int main(void) {
 	static uint8_t rom[AMI_ROM_SIZE / 2];
 	static const uint16_t program[] = {
@@ -379,6 +396,7 @@ int main(void) {
 	}
 	copperRead();
 	lineEnd();
+	eventCounts();
 	ami.unexpanded = true;
 	amiPower(&ami);
 	frames(1);
