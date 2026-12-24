@@ -286,6 +286,38 @@ static void copperRead(void) {
 	check("the copper's list, set after it was started", ami.m.chips.color[0], 0x0F0);
 }
 
+// The last slot on a line and the first two on the next that a CPU reading without a break has: refresh is in its
+// way, and so is the copper when its moves go on over the end of the line, by which of their words it's at
+static void lineEnd(void) {
+	static const uint16_t waits[] = { 0xFFFF, 0x90C1, 0x90C3 };
+	static const int first[] = { 0x10203, 0x1030C, 0x1020C };
+	for (int n = 0; n < 3; n++) {
+		amiPower(&ami);
+		frames(2);
+		amiWrite(&ami, 0x10000, waits[n], 1, 1);
+		amiWrite(&ami, 0x10002, 0xFFFE, 1, 1);
+		for (uint32_t i = 0; i < 40; i++) {
+			amiWrite(&ami, 0x10004 + 4 * i, 0x0180, 1, 1);
+			amiWrite(&ami, 0x10006 + 4 * i, 0, 1, 1);
+		}
+		amiWrite(&ami, 0x100A4, 0xFFFF, 1, 1);
+		amiWrite(&ami, 0x100A6, 0xFFFE, 1, 1);
+		amiWrite(&ami, 0xDFF080, 1, 1, 1);
+		amiWrite(&ami, 0xDFF082, 0, 1, 1);
+		amiWrite(&ami, 0xDFF096, 0x8280, 1, 1);
+		frames(2);
+		while (amiRead(&ami, 0xDFF006, 1, 1) >> 8 != 0x8F) {
+		}
+		int before = 0, at;
+		while ((at = amiRead(&ami, 0xDFF006, 1, 1)) >> 8 != 0x91) {
+			before = at;
+		}
+		int const next = amiRead(&ami, 0xDFF006, 1, 1);
+		at = (before & 0xFF) << 16 | (at & 0xFF) << 8 | (next & 0xFF);
+		check("the CPU's slots past the end of a line", at, first[n]);
+	}
+}
+
 int main(void) {
 	static uint8_t rom[AMI_ROM_SIZE / 2];
 	static const uint16_t program[] = {
@@ -346,6 +378,7 @@ int main(void) {
 		}
 	}
 	copperRead();
+	lineEnd();
 	input();
 	disk();
 	trace();

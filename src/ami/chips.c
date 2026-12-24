@@ -12,7 +12,7 @@
 enum { DMA_SOUND = 15, DMA_DISK = 16, DMA_SPRITE = 32, DMA_BLIT = 64, DMA_COPPER = 128, DMA_PLANES = 256, DMA_ALL = 512, DMA_NASTY = 1024 };
 enum { INT_TBE = 1, INT_DISK = 2, INT_SOFT = 4, INT_PORTS = 8, INT_COPPER = 16, INT_VBLANK = 32, INT_BLIT = 64, INT_SOUND = 128, INT_RBF = 0x800,
 	INT_SYNC = 0x1000, INT_EXTER = 0x2000, INT_MASTER = 0x4000 };
-enum { COP_OFF, COP_FIRST, COP_SECOND, COP_IDLE, COP_WAIT, COP_SKIP, COP_LATE, COP_JUMP1, COP_JUMP2 };
+enum { COP_OFF, COP_FIRST, COP_SECOND, COP_IDLE, COP_WAIT, COP_SKIP, COP_LATE, COP_HELD, COP_JUMP1, COP_JUMP2 };
 enum { NO_DRIVE = 4, SPIN_UP = 1700000 };   // (the motor's half a second)
 enum { SLOTS_AHEAD = 2 };   // how far the DMA's own slots, by their numbers in the manual, are ahead of c->h
 enum { INT_DELAY = 5 };   // the colour clocks from a slot that asks for an interrupt to the 68000 seeing it
@@ -1020,9 +1020,21 @@ static bool copperSlot(struct Ami* a, bool taken) {
 		c->copState = COP_WAIT;
 		return false;
 	}
+	// Two of its slots meet at the end of a line, $E2 and 0, and it has one of them: $E2, unless it's there for an
+	// instruction's second word, which it has at 0 (vAmigaTS's vblrace7 to 9, copvbl1 to 4, dasdma1 and coptim3)
+	if (c->h + SLOTS_AHEAD == 0xE2 && c->copState == COP_SECOND) {
+		c->copState = COP_HELD;
+		return false;
+	}
+	if (c->h + SLOTS_AHEAD == AMI_LINE_CLOCKS && c->copState != COP_HELD) {
+		return false;
+	}
 	// Every step of it needs the slot free, whether or not it uses the bus
 	if (!dma(c, DMA_COPPER) || taken) {
 		return false;
+	}
+	if (c->copState == COP_HELD) {
+		c->copState = COP_SECOND;
 	}
 	if (c->copState >= COP_JUMP1) {
 		c->copPointer = c->copStart[c->copState - COP_JUMP1];
@@ -1335,10 +1347,11 @@ static bool clockRun(struct Ami* a, bool cpu) {
 		}
 	}
 	if (h & 1 && h < 0x35) {
-		if (h <= 5) {
-			taken = true;   // refresh, whose fourth is at the end of the line
-		} else if (h <= 0x0B) {
-			taken = diskSlot(a);
+		if (h <= 0x0B) {
+			// Refresh has 1 to 7 (vAmigaTS's vblank1 to 8 and int3), though the manual's chart starts it a slot earlier
+			// and the disk at 7. Where a disk's first word goes instead isn't known: it's let through at 7 as well
+			bool const disk = h >= 7 && diskSlot(a);
+			taken = disk || h <= 7;
 		} else if (h >= 0x0D && h <= 0x13) {
 			int const n = (h - 0x0D) >> 1;
 			struct AmiSound* const s = &c->sound[n];
@@ -1351,8 +1364,6 @@ static bool clockRun(struct Ami* a, bool cpu) {
 				taken = true;
 			}
 		}
-	} else if (h == 0xE2) {
-		taken = true;
 	}
 	taken |= planeSlot(a, h);
 	if (!taken && h & 1 && h >= 0x15 && h < 0x35) {
