@@ -245,6 +245,25 @@ static void disk(void) {
 	free(state);
 }
 
+// A read of COPJMP1 starts the list, in the middle of a frame
+static void copperRead(void) {
+	static const uint16_t list[] = { 0x0180, 0x0F00, 0xFFFF, 0xFFFE };
+	amiPower(&ami);
+	frames(2);
+	for (uint32_t i = 0; i < 4; i++) {
+		amiWrite(&ami, 0x10000 + 2 * i, list[i], 1, 1);
+	}
+	amiWrite(&ami, 0xDFF080, 1, 1, 1);
+	amiWrite(&ami, 0xDFF082, 0, 1, 1);
+	amiWrite(&ami, 0xDFF096, 0x8280, 1, 1);
+	amiWrite(&ami, 0xDFF180, 0, 1, 1);
+	amiRead(&ami, 0xDFF088, 1, 1);
+	for (int i = 0; i < 8; i++) {
+		amiRead(&ami, 0xDFF006, 1, 1);
+	}
+	check("the copper's list, started by a read", ami.m.chips.color[0], 0xF00);
+}
+
 int main(void) {
 	static uint8_t rom[AMI_ROM_SIZE / 2];
 	static const uint16_t program[] = {
@@ -304,6 +323,7 @@ int main(void) {
 			amiRunFrame(&ami);
 		}
 	}
+	copperRead();
 	input();
 	disk();
 	trace();

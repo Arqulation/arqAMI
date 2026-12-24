@@ -1456,8 +1456,10 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	}
 	case 0x01C: return c->intena;
 	case 0x01E: return c->intreq;
+	// The copper's strobes are set off by a read too, which is how many programs start their list
+	case 0x088: copperJump(c, 0); break;
+	case 0x08A: copperJump(c, 1); break;
 	}
-	// One that can't be read has a write done to it, with what's on the bus
 	return 0xFFFF;
 }
 
