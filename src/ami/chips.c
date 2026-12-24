@@ -477,7 +477,8 @@ static void soundTick(struct Ami* a, int n) {
 
 // The colour clocks in which the channels, and the serial port, do nothing but count
 static uint32_t soundQuiet(const struct AmiChips* c) {
-	uint32_t quiet = c->serialLeft ? c->serialLeft - 1 : UINT32_MAX;
+	uint32_t quiet = c->serialLeft ? c->serialLeft - 1u : UINT32_MAX;
+	quiet = c->serialWait || c->serialTold ? 0 : quiet;
 	for (int n = 0; n < 4; n++) {
 		const struct AmiSound* const s = &c->sound[n];
 		if (s->state >= SOUND_HIGH) {
@@ -505,9 +506,25 @@ static void soundRun(struct Ami* a, uint64_t until) {
 				c->sound[i].wait -= n;
 			}
 		}
-		// The serial port sends to nobody
-		if (c->serialLeft && !(c->serialLeft -= n)) {
+		// The serial port sends to nobody: a word goes from its buffer to the shift register once that's empty, and
+		// from there bit by bit, a start bit first, until no ones are left
+		// (vAmigaTS's tsre1 to tsre9 have the clock it goes, and moveRgRg the interrupt, one later)
+		if (c->serialTold) {
+			c->serialTold = 0;
 			raise(a, INT_TBE);
+		}
+		c->serialWait = 0;
+		if (c->serialLeft) {
+			c->serialLeft -= n;
+		}
+		if (c->serialFull && !c->serialLeft) {
+			unsigned bits = 1;
+			for (unsigned v = c->serdat; v; v >>= 1) {
+				bits++;
+			}
+			c->serialLeft = bits * ((c->serper & 0x7FFFu) + 1);
+			c->serialFull = 0;
+			c->serialTold = 1;
 		}
 		int32_t level[4];
 		for (int i = 0; i < 4; i++) {
@@ -1542,7 +1559,7 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 		}
 		return pins;
 	}
-	case 0x018: return (uint16_t) (0x0800 | (c->intreq & INT_RBF) << 3 | (c->serialLeft ? 0 : 0x3000));
+	case 0x018: soundChange(a); return (uint16_t) (0x0800 | (c->intreq & INT_RBF) << 3 | (c->serialFull ? 0 : 0x2000) | (c->serialFull || c->serialLeft ? 0 : 0x1000));
 	case 0x01A: {
 		uint16_t const v = (uint16_t) (c->diskByte | (c->diskOn && dma(c, DMA_DISK) ? 0x4000 : 0) | (c->diskLength & 0x4000) >> 1 |
 			(c->diskShift == c->diskSync) << 12);
@@ -1624,7 +1641,7 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 		c->v = (uint16_t) ((c->v & 0xFF) | (data & 1) << 8);
 		break;
 	case 0x02E: c->copDanger = data >> 1 & 1; break;
-	case 0x030: soundChange(a); c->serdat = data; c->serialLeft = 10u * ((c->serper & 0x7FFFu) + 1); break;
+	case 0x030: soundChange(a); c->serdat = data; c->serialFull = 1; c->serialWait = 1; break;
 	case 0x032: c->serper = data; break;
 	case 0x034: c->potgo = data; break;
 	case 0x036: c->mouse[0] = c->mouse[1] = (uint16_t) ((c->mouse[0] & 0x0303) | (data & 0xFCFC)); break;

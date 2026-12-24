@@ -458,6 +458,29 @@ static void collisions(void) {
 	}
 }
 
+// The serial port: a word waits in its buffer while the one before is sent, a bit at a time until its last one
+static void serial(void) {
+	amiPower(&ami);
+	frames(1);
+	amiWrite(&ami, 0xDFF032, 99, 1, 1);
+	amiWrite(&ami, 0xDFF09C, 1, 1, 1);
+	check("an idle serial port", amiRead(&ami, 0xDFF018, 1, 1) & 0x3000, 0x3000);
+	amiWrite(&ami, 0xDFF030, 0x0107, 1, 1);
+	ami.m.clock += 16;
+	check("a word on its way", amiRead(&ami, 0xDFF018, 1, 1) & 0x3000, 0x2000);
+	check("which has left the buffer", amiRead(&ami, 0xDFF01E, 1, 1) & 1, 1);
+	amiWrite(&ami, 0xDFF09C, 1, 1, 1);
+	amiWrite(&ami, 0xDFF030, 1, 1, 1);
+	ami.m.clock += 2 * 900;
+	check("another waits", amiRead(&ami, 0xDFF018, 1, 1) & 0x3000, 0);
+	check("without an interrupt", amiRead(&ami, 0xDFF01E, 1, 1) & 1, 0);
+	ami.m.clock += 2 * 100;
+	check("until ten bits have gone", amiRead(&ami, 0xDFF018, 1, 1) & 0x3000, 0x2000);
+	check("and then has one", amiRead(&ami, 0xDFF01E, 1, 1) & 1, 1);
+	ami.m.clock += 2 * 200;
+	check("the last is shorter", amiRead(&ami, 0xDFF018, 1, 1) & 0x3000, 0x3000);
+}
+
 static void eventCounts(void) {
 	amiPower(&ami);
 	frames(2);
@@ -554,6 +577,7 @@ int main(void) {
 	deniseWrites();
 	collisions();
 	looks();
+	serial();
 	eventCounts();
 	motorLine();
 	ami.unexpanded = true;

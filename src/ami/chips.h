@@ -93,7 +93,8 @@ struct AmiChips {
 	int32_t heard[2], heardClocks;   // since the last sample
 	uint32_t samplePhase;
 	uint16_t potgo, serper, serdat;
-	uint32_t serialLeft;
+	uint32_t serialLeft;             // the colour clocks its shift register is busy for
+	uint8_t serialFull, serialWait, serialTold;   // whether serdat is still to go there, was just written, and just went
 	uint32_t diskPointer;
 	uint16_t diskLength, diskSync, diskShift, diskByte, diskWords[4];
 	uint8_t diskBits, diskWaiting, diskCount, diskOn;   // waiting: for the sync word; count: words held
