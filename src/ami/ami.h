@@ -65,7 +65,8 @@ struct Ami {
 		uint8_t irq;             // the level the 68000 sees Paula ask for, 0 for none
 		uint8_t irqWaiting, irqLevel[AMI_IRQ_MOST];   // and those on their way to it, the oldest first
 		uint64_t irqAt[AMI_IRQ_MOST], lookedAt;       // the colour clock each arrives, and the one the 68000 last looked in
-		uint16_t bus;            // what was last on the bus
+		uint16_t bus;            // what was last on the chip bus
+		uint8_t busDma;          // and whether DMA put it there
 		struct AmiChips chips;
 		struct Cia cia[2];
 		uint8_t written[AMI_WRITTEN_MOST * 2];   // what's being written to a disk, put on its track in one piece

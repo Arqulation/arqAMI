@@ -78,15 +78,21 @@ static uint8_t* ramAt(struct Ami* a, uint32_t address) {
 	return address >= 0xC00000 && address - 0xC00000 < info->slowSize && !a->unexpanded ? a->slow + (address - 0xC00000) : NULL;
 }
 
+// The word of an access of the 68000's stays on the chip bus until the next one there, its own or DMA's
+static uint16_t chipBus(struct Ami* a, uint16_t data) {
+	a->m.busDma = 0;
+	return a->m.bus = data;
+}
+
 uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
 	if (address >= 0xF80000 || (address < 0x200000 && overlay(a))) {
 		const uint8_t* const p = a->rom + (address & (AMI_ROM_SIZE - 1));
-		return a->m.bus = (uint16_t) (p[0] << 8 | p[1]);
+		return (uint16_t) (p[0] << 8 | p[1]);
 	}
 	const uint8_t* const p = ramAt(a, address);
 	if (p) {
 		waitChips(a);
-		return a->m.bus = (uint16_t) (p[0] << 8 | p[1]);
+		return chipBus(a, (uint16_t) (p[0] << 8 | p[1]));
 	}
 	if (address >= 0xA00000 && address < 0xC00000) {
 		// CIA A is on the low half of the bus, for A12 low, and CIA B on the high, for A13 low
@@ -98,21 +104,26 @@ uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
 		if (!(address & 0x2000) && upper) {
 			data = (uint16_t) ((data & 0xFF) | ciasRead(a, 1, address >> 8 & 15) << 8);
 		}
-		return a->m.bus = data;
+		return data;
 	}
 	if (address >= 0xC00000 && address < 0xE00000) {
 		waitChips(a);
-		return a->m.bus = chipsRead(a, address & 0x1FE);
+		uint32_t const reg = address & 0x1FE;
+		uint16_t const data = chipsRead(a, reg);
+		if (reg < 0x20) {
+			chipBus(a, data);   // (from there on they're only for writing)
+		}
+		return data;
 	}
 	return 0xFFFF;
 }
 
 void amiWrite(struct Ami* a, uint32_t address, uint16_t data, bool upper, bool lower) {
 	uint8_t* const p = ramAt(a, address);
-	a->m.bus = data;
 	if (p) {
 		// (Under the ROM too: only reads see it)
 		waitChips(a);
+		chipBus(a, data);
 		if (upper) {
 			p[0] = (uint8_t) (data >> 8);
 		}
@@ -129,6 +140,7 @@ void amiWrite(struct Ami* a, uint32_t address, uint16_t data, bool upper, bool l
 		}
 	} else if (address >= 0xC00000 && address < 0xE00000) {
 		waitChips(a);
+		chipBus(a, data);
 		chipsWrite(a, address & 0x1FE, data);
 	}
 }
@@ -161,7 +173,7 @@ void amiRunFrame(struct Ami* a) {
 
 // --- Save states: "arqAMI", a version and the model; the machine, the CPU and the memory it has
 
-enum { STATE_VERSION = 12, STATE_HEAD = 16 };
+enum { STATE_VERSION = 13, STATE_HEAD = 16 };
 
 size_t amiStateSize(const struct Ami* a) {
 	return STATE_HEAD + sizeof(a->m) + amiCpuStateSize() + amiModels[a->model].chipSize + amiModels[a->model].slowSize;

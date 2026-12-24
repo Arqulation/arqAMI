@@ -318,6 +318,86 @@ static void lineEnd(void) {
 	}
 }
 
+static void copperList(const uint16_t* list, uint32_t words) {
+	amiPower(&ami);
+	frames(2);
+	for (uint32_t i = 0; i < words; i++) {
+		amiWrite(&ami, 0x10000 + 2 * i, list[i], 1, 1);
+	}
+	amiWrite(&ami, 0x10000 + 2 * words, 0xFFFF, 1, 1);
+	amiWrite(&ami, 0x10002 + 2 * words, 0xFFFE, 1, 1);
+	amiWrite(&ami, 0xDFF080, 1, 1, 1);
+	amiWrite(&ami, 0xDFF082, 0, 1, 1);
+}
+
+// Reading a register that's only for writing writes it, with the word left on the chip bus
+static void busWord(void) {
+	amiPower(&ami);
+	frames(2);
+	amiWrite(&ami, 0x10000, 0x33FC, 1, 1);
+	check("a read of a colour after the 68000's own word", amiRead(&ami, 0xDFF180, 1, 1), 0xFFFF);
+	check("which the colour gets", ami.m.chips.color[0], 0x3FC);
+	ami.m.bus = 0x0123;
+	ami.m.busDma = 1;
+	check("and after a word of DMA's", amiRead(&ami, 0xDFF180, 1, 1), 0x0123);
+	check("which the colour gets too", ami.m.chips.color[0], 0x123);
+}
+
+// The first two slots one bitplane takes from a CPU that reads without a break, by the beam, which it reads five on
+static void planeSlots(void) {
+	amiPower(&ami);
+	frames(2);
+	static const uint16_t set[][2] = { { 0x08E, 0x2C81 }, { 0x090, 0x2CC1 }, { 0x092, 0x38 }, { 0x094, 0xD0 }, { 0x100, 0x1000 }, { 0x096, 0x8300 } };
+	for (unsigned i = 0; i < sizeof(set) / sizeof(*set); i++) {
+		amiWrite(&ami, 0xDFF000 + set[i][0], set[i][1], 1, 1);
+	}
+	frames(1);
+	while (amiRead(&ami, 0xDFF006, 1, 1) != 0x9030) {
+	}
+	int gaps[2] = { 0, 0 }, n = 0;
+	for (int at = 0x31; at < 0x60 && n < 2; at++) {
+		if ((amiRead(&ami, 0xDFF006, 1, 1) & 0xFF) != at) {
+			gaps[n++] = at++ - 5;
+		}
+	}
+	check("a bitplane's first slot", gaps[0], 0x3F);
+	check("and its second", gaps[1], 0x47);
+}
+
+// A skip looks at the beam at $3A after a wait for $30, so by one bit of it at a time
+static void copperSkip(void) {
+	for (uint16_t bit = 2; bit < 0x80; bit = (uint16_t) (bit << 1)) {
+		uint16_t const list[] = { 0x9031, 0xFFFE, 0x90FF, (uint16_t) (0xFF01 | bit), 0x0180, 0x0F00 };
+		copperList(list, 6);
+		amiWrite(&ami, 0xDFF180, 0, 1, 1);
+		amiWrite(&ami, 0xDFF096, 0x8280, 1, 1);
+		frames(2);
+		check("a skip, by the beam", !ami.m.chips.color[0], !!(0x3A & bit));
+	}
+}
+
+// Where a bitplane's word and a colour change the picture when the copper writes one after the other: the colour, four
+// clocks later, is there first
+static void deniseWrites(void) {
+	static const uint16_t list[] = { 0x9051, 0xFFFE, 0x0110, 0xFFFF, 0x0180, 0x0F00, 0x9101, 0xFFFE, 0x0180, 0 };
+	copperList(list, 10);
+	static const uint16_t set[][2] = { { 0x08E, 0x2C81 }, { 0x090, 0x2CC1 }, { 0x100, 0x1000 }, { 0x182, 0x00F }, { 0x180, 0 }, { 0x096, 0x8280 } };
+	for (unsigned i = 0; i < sizeof(set) / sizeof(*set); i++) {
+		amiWrite(&ami, 0xDFF000 + set[i][0], set[i][1], 1, 1);
+	}
+	frames(3);
+	const uint32_t* const line = ami.picture + (0x90 - 25) * 2 * AMI_WIDTH;
+	int red = 0, blue = 0;
+	while (red < AMI_WIDTH && !(line[red] & 0xFF0000)) {
+		red++;
+	}
+	while (blue < AMI_WIDTH && !(line[blue] & 0xFF)) {
+		blue++;
+	}
+	check("a colour on the screen", red, 136);
+	check("and a bitplane's word", blue, 148);
+}
+
 // The beam's position as each CIA's event counter goes up, which the frames of the 68000's polling blur a little
 static void eventCounts(void) {
 	amiPower(&ami);
@@ -409,6 +489,10 @@ int main(void) {
 	}
 	copperRead();
 	lineEnd();
+	busWord();
+	planeSlots();
+	copperSkip();
+	deniseWrites();
 	eventCounts();
 	motorLine();
 	ami.unexpanded = true;

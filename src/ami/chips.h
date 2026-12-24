@@ -25,8 +25,8 @@ struct AmiSound {
 struct AmiSprite {
 	uint32_t pointer;
 	uint16_t pos, ctl, dataA, dataB;
-	uint16_t shiftA, shiftB;
-	uint8_t armed, left, on;
+	uint16_t shiftA, shiftB, dot;    // dot: where Denise has it start
+	uint8_t armed, left, on, attached;
 };
 
 struct AmiBlitter {
@@ -72,11 +72,15 @@ struct AmiChips {
 	uint8_t copState, copDanger, copSkip;
 	struct AmiBlitter blit;
 
-	// Denise
-	uint16_t con0, con1, con2, planes[6], shift[6];
+	// Denise, whose registers have what was written a little later, all but the colours. Agnus listens to some of them
+	// too: con0 and the window above, and the sprites' pos and ctl, are its
+	struct AmiLate { uint16_t reg, data, left; } late[4];   // the oldest first; left: like planesTrip
+	uint8_t lates;
+	uint16_t con0, mode, con1, con2, planes[6], shift[6];   // mode: Denise's con0
+	uint8_t windowOpens, windowCloses;
 	uint8_t planesNew;               // a bit for the odd ones and one for the even, until they're loaded
 	uint16_t planesOnWay[6], planesHeld[6];   // all of them as the first plane's was fetched, and as they got to Denise
-	uint8_t planesTrip;              // the colour clocks until they get there
+	uint8_t planesTrip;              // the colour clocks until they get there, and one
 	uint16_t drawn, drawTo;          // the colour clocks of this line Denise has drawn, and those it could have
 	uint8_t windowOn, planesSeen;    // seen: a bitplane word has come on this line, without which no sprite is shown
 	uint16_t color[32], held;        // held: hold-and-modify's last colour
