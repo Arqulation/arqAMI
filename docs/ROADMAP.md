@@ -32,6 +32,7 @@ every game of its kind starts and answers input.
 - [x] Four drives, each past the first with the game's next disk in it
 - [x] Joysticks, mouse, keyboard, the on-screen keyboard (arqZ80's, shared)
 - [x] Disk swapping and playlists (arqMSX's, shared)
+- [x] The memory expansion as an option, for early games that only start without it
 - [ ] The machine a game needs, by a table of hashes
 
 ## 2. The A500+, A600 and A1200

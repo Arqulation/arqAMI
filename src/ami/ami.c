@@ -75,7 +75,7 @@ static uint8_t* ramAt(struct Ami* a, uint32_t address) {
 	if (address < 0x200000) {
 		return a->chip + (address & (info->chipSize - 1));
 	}
-	return address >= 0xC00000 && address - 0xC00000 < info->slowSize ? a->slow + (address - 0xC00000) : NULL;
+	return address >= 0xC00000 && address - 0xC00000 < info->slowSize && !a->unexpanded ? a->slow + (address - 0xC00000) : NULL;
 }
 
 uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
@@ -173,6 +173,7 @@ static void stateHead(const struct Ami* a, uint8_t* head) {
 	head[8] = STATE_VERSION;
 	head[9] = (uint8_t) a->model;
 	head[10] = a->ntsc;
+	head[11] = a->unexpanded;
 	memcpy(head + 12, &a->romCrc, 4);
 }
 

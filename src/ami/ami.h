@@ -55,6 +55,7 @@ struct Ami {
 	uint32_t romCrc;             // of the file, or of half of it when it's the same twice
 	struct ArqDisk* disks[AMI_DRIVES];
 	int drives;                  // how many are plugged in
+	bool unexpanded;             // without the slow memory, for the games it upsets; set before power
 	struct AmiInput input;       // set before each frame
 
 	// What a save state holds. Nothing in it points outside.

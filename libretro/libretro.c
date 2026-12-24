@@ -65,6 +65,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"More drives hold the game's next disks, for games that look for them there. Each takes some memory, and a few "
 		"games won't start with more than one. Applies on Restart.",
 		NULL, "system", { { "1", "1" }, { "2", "2" }, { "3", "3" }, { "4", "4" }, { NULL, NULL } }, "1" },
+	{ "arq_ami_expansion", "Memory Expansion", NULL,
+		"The 512 KB most A500s had added, which later games need. Some early games only start without it. Applies on "
+		"Restart.",
+		NULL, "system", SWITCH_VALUES, "enabled" },
 	{ "arq_ami_port1", "Amiga Port 1", NULL,
 		"What's in the mouse's port. Auto: the mouse, until controller 2 is used as a joystick there. Controller 1 "
 		"is always the joystick in port 2, where most games want it.",
@@ -481,6 +485,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 	ami.model = AMI_A500;
 	ami.ntsc = optionIs(environ_cb, "arq_ami_region", "ntsc");
 	ami.drives = drives();
+	ami.unexpanded = optionIs(environ_cb, "arq_ami_expansion", "disabled");
 	if (!findRom()) {
 		arqLoadError(environ_cb, logger, "arqAMI", "the %s's Kickstart 1.3 (kick34005.A500) isn't in the system folder", amiModels[ami.model].name);
 		return false;
@@ -522,6 +527,7 @@ void retro_reset(void) {
 	bool const changed = ntsc != ami.ntsc;
 	ami.ntsc = ntsc;
 	ami.drives = drives();
+	ami.unexpanded = optionIs(environ_cb, "arq_ami_expansion", "disabled");
 	disksDrives((unsigned) ami.drives - 1);
 	amiPower(&ami);
 	if (changed) {

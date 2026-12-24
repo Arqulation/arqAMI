@@ -6,6 +6,7 @@
 // Runs the A500 for a number of frames and prints a line: the CRC-32s of the last picture, of every picture
 // and of the memory, and the 68000's PC. In the environment:
 //   NTSC=1      a 60 Hz machine
+//   BARE=1      without the memory expansion
 //   FRAMES=1    a line a frame: its number, its picture's CRC-32 and the PC
 //   INPUT="300+k40 310-k40 400+b16"  what is pressed and let go, and at which frame: a key (its raw code in
 //               hexadecimal), port 1's lines (a) or port 2's (b), or the mouse moving right (x) or down (y)
@@ -106,6 +107,7 @@ int main(int argc, char** argv) {
 		free(data);
 	}
 	ami.ntsc = getenv("NTSC") != NULL;
+	ami.unexpanded = getenv("BARE") != NULL;
 	bool const eachFrame = getenv("FRAMES") != NULL, states = getenv("STATES") != NULL, unhashed = getenv("NOHASH") != NULL;
 	amiPower(&ami);
 	uint8_t* const state = malloc(amiStateSize(&ami));

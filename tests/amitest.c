@@ -379,6 +379,13 @@ int main(void) {
 	}
 	copperRead();
 	lineEnd();
+	ami.unexpanded = true;
+	amiPower(&ami);
+	frames(1);
+	amiWrite(&ami, 0xC00002, 0x1234, 1, 1);
+	check("no slow memory without the expansion", amiRead(&ami, 0xC00002, 1, 1) != 0x1234, 1);
+	check("nor a state from one with it", amiLoadState(&ami, state, size), 0);
+	ami.unexpanded = false;
 	input();
 	disk();
 	trace();
