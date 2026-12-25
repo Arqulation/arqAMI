@@ -7,6 +7,7 @@
 // copper, the blitter and the 68000 that wants it.
 #include "ami.h"
 
+#include <pthread.h>
 #include <string.h>
 
 enum { DMA_SOUND = 15, DMA_DISK = 16, DMA_SPRITE = 32, DMA_BLIT = 64, DMA_COPPER = 128, DMA_PLANES = 256, DMA_ALL = 512, DMA_NASTY = 1024 };
@@ -564,6 +565,61 @@ static void soundChange(struct Ami* a) {
 
 // --- Denise
 
+// Drawing can be done on a second core, from what it's told of every change it goes by, in order. It has the machine's
+// drawing state for the length of a frame, in a copy of its own, and nothing else of the machine: what's drawn, and the
+// state that's put back at the end, are the same as without it
+enum { TELL_DRAW, TELL_LINE, TELL_BEAM, TELL_FIELD, TELL_CON0, TELL_FMODE, TELL_COLOR, TELL_WIDE, TELL_LATE, TELL_PLANES };
+enum { TELL_WORDS = 1 << 15, TELL_MOST = 16, TELL_OFTEN = TELL_WORDS / 8, TELL_LINES = 16, TELL_READS = 8 };
+static struct {
+	bool on;                         // it has the drawing state
+	bool started, failed;
+	uint8_t reads;                   // how often this frame has had to wait for it
+	struct Ami* ami;
+	uint32_t put, given, room;       // the machine's: words written, those the other core may have, and where they must end
+	pthread_t thread;
+	pthread_mutex_t lock;
+	pthread_cond_t work, back;
+	uint32_t head, tail;             // under the lock, as is quit: words given and done
+	bool quit;
+	uint64_t words[TELL_WORDS];
+	struct Ami copy;                 // (all but its chips, palette and model is never touched)
+} behind = { .lock = PTHREAD_MUTEX_INITIALIZER, .work = PTHREAD_COND_INITIALIZER, .back = PTHREAD_COND_INITIALIZER };
+
+static void behindGive(void) {
+	pthread_mutex_lock(&behind.lock);
+	behind.head = behind.given = behind.put;
+	pthread_cond_signal(&behind.work);
+	pthread_mutex_unlock(&behind.lock);
+}
+
+// Until no more than so many words are left to do
+static void behindWait(uint32_t most) {
+	behindGive();
+	pthread_mutex_lock(&behind.lock);
+	while (behind.head - behind.tail > most) {
+		pthread_cond_wait(&behind.back, &behind.lock);
+	}
+	behind.room = behind.tail + TELL_WORDS;
+	pthread_mutex_unlock(&behind.lock);
+}
+
+// A change that comes once the line's drawn as far as `to`
+static void tellAt(uint32_t to, unsigned kind, unsigned which, uint64_t data) {
+	// (Before it's written, as some have more words to come)
+	if (behind.room - behind.put < TELL_MOST) {
+		behindWait(TELL_WORDS / 2);
+	} else if (behind.put - behind.given >= TELL_OFTEN) {
+		behindGive();
+	}
+	behind.words[behind.put++ % TELL_WORDS] = kind | to << 8 | (uint64_t) which << 32;
+	behind.words[behind.put++ % TELL_WORDS] = data;
+}
+static void tell(const struct AmiChips* c, unsigned kind, unsigned which, uint64_t data) {
+	if (behind.on) {
+		tellAt(c->drawTo, kind, which, data);
+	}
+}
+
 static uint32_t rgb(uint16_t c) {
 	return (uint32_t) ((c >> 8 & 15) * 0x11) << 16 | (uint32_t) ((c >> 4 & 15) * 0x11) << 8 | (uint32_t) ((c & 15) * 0x11);
 }
@@ -749,7 +805,7 @@ static void dot(struct AmiChips* c, uint32_t x, uint32_t* out) {
 static uint32_t* pictureLine(struct Ami* a, uint32_t line) {
 	uint32_t const first = chipsSixty(a) ? 21 : 25;
 	uint32_t const y = (line - first) * 2 + (a->m.chips.con0 & 4 && !a->m.chips.longField);
-	return line >= first && y < AMI_HEIGHT ? a->picture + y * AMI_WIDTH : NULL;
+	return line >= first && y < AMI_HEIGHT ? (a == &behind.copy ? behind.ami : a)->picture + y * AMI_WIDTH : NULL;
 }
 
 // A byte's bits, one to a byte, the first on the screen lowest; and the colour each value of two playfields has, with
@@ -1352,7 +1408,7 @@ static void planesArrive(struct AmiChips* c) {
 
 // Draws what the beam has gone by since the last time. That's put off until something Denise goes by is about to
 // change, so it can be done in long runs; a line's end is the longest it waits
-static void denise(struct Ami* a) {
+static void deniseDraw(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
 	uint32_t h = c->drawn, end = c->drawTo;
 	c->drawn = c->drawTo;
@@ -1408,12 +1464,33 @@ static void denise(struct Ami* a) {
 }
 
 
-static void deniseLate(struct Ami* a, uint32_t reg, uint64_t data) {
-	struct AmiChips* const c = &a->m.chips;
-	denise(a);
+static void denise(struct Ami* a) {
+	if (!behind.on) {
+		deniseDraw(a);
+	}
+}
+
+static void lateAdd(struct AmiChips* c, uint32_t reg, uint64_t data) {
 	if (c->lates < 4) {   // (there's a write a clock at most, so never more than three)
 		c->late[c->lates++] = (struct AmiLate) { data, (uint16_t) reg, LATE };
 	}
+}
+
+static void deniseLate(struct Ami* a, uint32_t reg, uint64_t data) {
+	struct AmiChips* const c = &a->m.chips;
+	if (behind.on) {
+		tell(c, TELL_LATE, reg, data);
+		return;
+	}
+	deniseDraw(a);
+	lateAdd(c, reg, data);
+}
+
+static void planesLeave(struct AmiChips* c) {
+	planesArrive(c);   // (in super-high resolution there are some every two clocks)
+	memcpy(c->planesOnWay, c->planes, sizeof(c->planesOnWay));
+	memcpy(c->lisa.onWay, c->lisa.planes, sizeof(c->lisa.onWay));
+	c->planesTrip = LATE;
 }
 
 static void deniseStart(struct Ami* a) {
@@ -1423,16 +1500,146 @@ static void deniseStart(struct Ami* a) {
 	}
 }
 
+static uint32_t behindDo(struct Ami* a, uint32_t at) {
+	struct AmiChips* const c = &a->m.chips;
+	uint64_t const head = behind.words[at++ % TELL_WORDS], data = behind.words[at++ % TELL_WORDS];
+	uint32_t const which = (uint32_t) (head >> 32);
+	c->drawTo = (uint16_t) (head >> 8);
+	deniseDraw(a);
+	switch (head & 0xFF) {
+	case TELL_LINE: c->drawn = c->drawTo = 0; // fall through
+	case TELL_BEAM: c->v = (uint16_t) data; c->longField = (uint8_t) which; break;
+	case TELL_FIELD: c->beamcon = (uint16_t) data; break;
+	case TELL_CON0: c->con0 = (uint16_t) data; break;
+	case TELL_FMODE: c->lisa.fmode = (uint16_t) data; break;
+	case TELL_COLOR: c->color[which] = (uint16_t) data; paletteSet(a, which); break;
+	case TELL_WIDE: c->lisa.color[which] = (uint32_t) data; break;
+	case TELL_LATE: lateAdd(c, which, data); break;
+	case TELL_PLANES: {
+		uint64_t const some[2] = { data, behind.words[at++ % TELL_WORDS] };
+		memcpy(c->planes, some, sizeof(c->planes));
+		for (int i = 0; i < 8; i++) {
+			c->lisa.planes[i] = behind.words[at++ % TELL_WORDS];
+		}
+		planesLeave(c);
+	}
+	}
+	return at;
+}
+
+static void* behindRun(void* unused) {
+	(void) unused;
+	pthread_mutex_lock(&behind.lock);
+	for (;;) {
+		while (behind.head == behind.tail && !behind.quit) {
+			pthread_cond_wait(&behind.work, &behind.lock);
+		}
+		if (behind.quit) {
+			break;
+		}
+		uint32_t const head = behind.head;
+		uint32_t at = behind.tail;
+		pthread_mutex_unlock(&behind.lock);
+		while (at != head) {
+			at = behindDo(&behind.copy, at);
+		}
+		pthread_mutex_lock(&behind.lock);
+		behind.tail = at;
+		pthread_cond_signal(&behind.back);
+	}
+	pthread_mutex_unlock(&behind.lock);
+	return NULL;
+}
+
+// Hands the drawing state over, for a frame
+void chipsBehind(struct Ami* a) {
+	if (a->alone || behind.failed) {
+		return;
+	}
+	if (!behind.started) {
+		behind.quit = false;
+		behind.head = behind.tail = behind.put = behind.given = 0;
+		behind.room = TELL_WORDS;
+		behind.failed = pthread_create(&behind.thread, NULL, behindRun, NULL);
+		if (behind.failed) {
+			return;
+		}
+		behind.started = true;
+	}
+	// (It has nothing to do now, so the copy is free to change)
+	behind.ami = a;
+	behind.copy.model = a->model;
+	behind.copy.ntsc = a->ntsc;
+	behind.copy.m.chips = a->m.chips;
+	memcpy(behind.copy.palette, a->palette, sizeof(a->palette));
+	behind.reads = 0;
+	behind.on = true;
+}
+
+// And takes it back, all of it drawn
+static void behindEnd(struct Ami* a) {
+	if (!behind.on) {
+		return;
+	}
+	struct AmiChips* const c = &a->m.chips;
+	const struct AmiChips* const d = &behind.copy.m.chips;
+	tell(c, TELL_DRAW, 0, 0);
+	behindWait(0);
+	behind.on = false;
+	memcpy(a->palette, behind.copy.palette, sizeof(a->palette));
+	memcpy(c->late, d->late, sizeof(c->late));
+	c->lates = d->lates;
+	c->mode = d->mode, c->con1 = d->con1, c->con2 = d->con2, c->con3 = d->con3;
+	memcpy(c->shift, d->shift, sizeof(c->shift));
+	c->windowOpens = d->windowOpens, c->windowCloses = d->windowCloses, c->windowOn = d->windowOn;
+	memcpy(c->windowFine, d->windowFine, sizeof(c->windowFine));
+	memcpy(c->planesOnWay, d->planesOnWay, sizeof(c->planesOnWay));
+	memcpy(c->planesHeld, d->planesHeld, sizeof(c->planesHeld));
+	c->planesNew = d->planesNew, c->planesTrip = d->planesTrip, c->planesSeen = d->planesSeen;
+	c->drawn = d->drawn;
+	c->held = d->held;
+	c->clxcon = d->clxcon, c->clxdat = d->clxdat;
+	for (int i = 0; i < 8; i++) {
+		struct AmiSprite* const s = &c->sprite[i];
+		const struct AmiSprite* const t = &d->sprite[i];
+		s->dataA = t->dataA, s->dataB = t->dataB, s->shiftA = t->shiftA, s->shiftB = t->shiftB, s->dot = t->dot;
+		s->armed = t->armed, s->left = t->left, s->attached = t->attached;
+	}
+	memcpy(c->lisa.onWay, d->lisa.onWay, sizeof(c->lisa.onWay));
+	memcpy(c->lisa.held, d->lisa.held, sizeof(c->lisa.held));
+	memcpy(c->lisa.shift, d->lisa.shift, sizeof(c->lisa.shift));
+	c->lisa.last = d->lisa.last, c->lisa.con4 = d->lisa.con4, c->lisa.clxcon2 = d->lisa.clxcon2;
+	memcpy(c->lisa.sprite, d->lisa.sprite, sizeof(c->lisa.sprite));
+}
+
+void amiEnd(void) {
+	if (behind.started) {
+		pthread_mutex_lock(&behind.lock);
+		behind.quit = true;
+		pthread_cond_signal(&behind.work);
+		pthread_mutex_unlock(&behind.lock);
+		pthread_join(behind.thread, NULL);
+		behind.started = false;
+	}
+}
+
 // --- Bitplanes and sprites
 
 // Writing the first plane's word has Denise take all of them at once, so what's fetched next can't change them
 static void planesFetched(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
-	denise(a);
-	planesArrive(c);   // (in super-high resolution there are some every two clocks)
-	memcpy(c->planesOnWay, c->planes, sizeof(c->planesOnWay));
-	memcpy(c->lisa.onWay, c->lisa.planes, sizeof(c->lisa.onWay));
-	c->planesTrip = LATE;
+	if (!behind.on) {
+		deniseDraw(a);
+		planesLeave(c);
+		return;
+	}
+	uint64_t some[2] = { 0, 0 };
+	memcpy(some, c->planes, sizeof(c->planes));
+	tell(c, TELL_PLANES, 0, some[0]);
+	behind.words[behind.put++ % TELL_WORDS] = some[1];
+	for (int i = 0; i < 8; i++) {
+		behind.words[behind.put++ % TELL_WORDS] = c->lisa.planes[i];
+	}
 }
 
 // fetchLast: this group of eight clocks is the last, or the stop has come and the next one will be
@@ -1942,13 +2149,21 @@ enum { TOD_LINE = 82, TOD_WHOLE = TOD_LINE - 17, TOD_HALF = TOD_LINE + 97 };
 static void lineStart(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
 	denise(a);
-	c->h = c->drawn = c->drawTo = 0;
+	uint32_t const drawn = c->drawTo;
+	c->h = c->drawTo = 0;
+	c->drawn = 0;
 	if (++c->v >= c->fieldLines + 256u) {
 		c->v = 0;
 		c->longField = c->con0 & 4 ? !c->longField : c->longField;
 		c->fieldLines = (uint8_t) ((chipsSixty(a) ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
 		copperJump(c, 0);
 		raise(a, INT_VBLANK);
+	}
+	if (behind.on) {
+		tellAt(drawn, TELL_LINE, c->longField, c->v);
+		if (c->v % TELL_LINES == 0) {
+			behindGive();
+		}
 	}
 	ciasNext(a);
 	levels(a, a->m.chips.clock);
@@ -2303,6 +2518,15 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	case 0x00A: return portCount(a, 0);
 	case 0x00C: return portCount(a, 1);
 	case 0x00E: {
+		if (behind.on && ++behind.reads < TELL_READS) {
+			struct AmiChips* const d = &behind.copy.m.chips;
+			tell(c, TELL_DRAW, 0, 0);
+			behindWait(0);
+			uint16_t const v = d->clxdat;
+			d->clxdat = 0;
+			return v | 0x8000;
+		}
+		behindEnd(a);   // (a program that looks all the time waits less without it)
 		denise(a);
 		uint16_t const v = c->clxdat;
 		c->clxdat = 0;
@@ -2356,20 +2580,27 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 				uint32_t const parts = (uint32_t) (data & 0xF00) << 8 | (uint32_t) (data & 0xF0) << 4 | (data & 15u);
 				denise(a);
 				*wide = c->lisa.bank & 0x200 ? (*wide & 0xF0F0F0) | parts : parts * 0x11;
+				tell(c, TELL_WIDE, (unsigned) (wide - c->lisa.color), *wide);
 			}
 			if (c->color[n] != (data & 0xFFF)) {
 				denise(a);
 				c->color[n] = data & 0xFFF;
-				paletteSet(a, n);
+				if (behind.on) {
+					tell(c, TELL_COLOR, n, c->color[n]);
+				} else {
+					paletteSet(a, n);
+				}
 			}
 		} else if (reg == 0x1DC && ecs(a)) {
 			// (Only the number of lines, from this field on. Its programmable timings aren't done)
 			denise(a);
 			c->beamcon = data;
+			tell(c, TELL_FIELD, 0, data);
 			c->fieldLines = (uint8_t) ((chipsSixty(a) ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
 		} else if (reg == 0x1FC && aga(a)) {
 			denise(a);
 			c->lisa.fmode = data;
+			tell(c, TELL_FMODE, 0, data);
 		} else if (reg == 0x1E4 && ecs(a)) {
 			deniseLate(a, reg, data);
 			c->windowHigh = data;
@@ -2432,6 +2663,7 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 		c->longField = data >> 15;
 		c->fieldLines = (uint8_t) ((chipsSixty(a) ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);   // this field's too
 		c->v = (uint16_t) ((c->v & 0xFF) | (data & 1) << 8);
+		tell(c, TELL_BEAM, c->longField, c->v);
 		break;
 	case 0x02E: c->copDanger = data >> 1 & 1; break;
 	case 0x030: soundChange(a); c->serdat = data; c->serialFull = 1; c->serialWait = 1; break;
@@ -2488,6 +2720,9 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	case 0x100:
 		data &= ecs(a) ? 0xFFFF : 0xFF0E;   // (super-high resolution and what turns on con3 are the ECS's)
 		deniseLate(a, reg, data);
+		if ((c->con0 ^ data) & 4) {
+			tell(c, TELL_CON0, 0, data);
+		}
 		c->con0 = data;
 		break;
 	case 0x106:
@@ -2563,6 +2798,7 @@ void ciasWrite(struct Ami* a, int which, unsigned reg, uint8_t data) {
 // --- Power
 
 void chipsFinish(struct Ami* a) {
+	behindEnd(a);
 	denise(a);
 	soundRun(a, a->m.chips.clock);
 	disksTurn(a, a->m.chips.clock);
@@ -2570,6 +2806,7 @@ void chipsFinish(struct Ami* a) {
 
 void chipsReset(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
+	behindEnd(a);
 	denise(a);
 	soundChange(a);
 	c->dmacon = c->intena = c->intreq = c->adkcon = 0;

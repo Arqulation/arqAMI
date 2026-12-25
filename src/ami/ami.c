@@ -214,6 +214,7 @@ void amiRunFrame(struct Ami* a) {
 	uint32_t const lines = c->fieldLines + 256u;
 	a->soundFrames = 0;
 	a->quietTo = a->plainTo = 0;
+	chipsBehind(a);
 	chipsRun(a, a->m.clock / 2);
 	chipsInput(a);
 	a->plainTo = 0;

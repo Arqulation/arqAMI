@@ -58,6 +58,7 @@ struct Ami {
 	struct ArqDisk* disks[AMI_DRIVES];
 	int drives;                  // how many are plugged in
 	bool unexpanded;             // without the slow memory, for the games it upsets; set before power
+	bool alone;                  // draws on the machine's own core, not on a second one
 	int64_t startTime;           // the battery clock's at power: seconds since 2000 began, where the player is
 	struct AmiInput input;       // set before each frame
 
@@ -95,6 +96,7 @@ void amiInsert(struct Ami* ami, int drive, struct ArqDisk* disk);
 void amiPower(struct Ami* ami);
 void amiReset(struct Ami* ami);   // the same, but the battery clock goes on
 void amiRunFrame(struct Ami* ami);
+void amiEnd(void);                // stops the second core's thread, which the next frame starts again
 double amiClockHz(const struct Ami* ami);
 double amiFps(const struct Ami* ami);
 enum { AMI_SOUND_HZ = 48000 };

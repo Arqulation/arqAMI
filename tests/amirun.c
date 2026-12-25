@@ -128,6 +128,7 @@ int main(int argc, char** argv) {
 		ami.model = getenv("MODEL") && !strcmp(getenv("MODEL"), amiModels[i].key) ? (enum AmiModel) i : ami.model;
 	}
 	ami.unexpanded = getenv("BARE") != NULL;
+	ami.alone = getenv("ALONE") != NULL;
 	bool const eachFrame = getenv("FRAMES") != NULL, states = getenv("STATES") != NULL, unhashed = getenv("NOHASH") != NULL;
 	amiPower(&ami);
 	uint8_t* const state = malloc(amiStateSize(&ami));

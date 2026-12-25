@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
 #include <time.h>
 #include <sys/stat.h>
 
@@ -339,7 +340,7 @@ void retro_set_audio_sample_batch(retro_audio_sample_batch_t cb) { audio_batch_c
 void retro_set_input_poll(retro_input_poll_t cb) { input_poll_cb = cb; }
 void retro_set_input_state(retro_input_state_t cb) { input_state_cb = cb; }
 void retro_init(void) {}
-void retro_deinit(void) {}
+void retro_deinit(void) { amiEnd(); }
 unsigned retro_api_version(void) { return RETRO_API_VERSION; }
 void retro_set_controller_port_device(unsigned port, unsigned device) { (void) port, (void) device; }
 
@@ -552,6 +553,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 		}
 	}
 	ami.startTime = playersTime();
+	ami.alone = sysconf(_SC_NPROCESSORS_ONLN) < 2;
 	amiPower(&ami);
 	sixty = chipsSixty(&ami);
 	toldNtsc = ami.ntsc;
