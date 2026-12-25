@@ -150,6 +150,12 @@ uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
 		}
 		return data;
 	}
+	if (ideAt(a, address)) {
+		chipsRun(a, a->m.clock / 2);
+		uint16_t const data = ideRead(a, address, upper);
+		chipsLevels(a);
+		return data;
+	}
 	if (batteryAt(a, address) && lower) {
 		batteryRun(a);
 		return (uint16_t) (0xFFF0 | msm6242Read(&a->m.battery, address >> 2));
@@ -182,6 +188,10 @@ void amiWrite(struct Ami* a, uint32_t address, uint16_t data, bool upper, bool l
 		waitChips(a);
 		chipBus(a, data);
 		chipsWrite(a, address & 0x1FE, data);
+	} else if (ideAt(a, address)) {
+		chipsRun(a, a->m.clock / 2);
+		ideWrite(a, address, data, upper, lower);
+		chipsLevels(a);
 	} else if (batteryAt(a, address) && lower) {
 		batteryRun(a);
 		msm6242Write(&a->m.battery, address >> 2, (uint8_t) data);
@@ -196,6 +206,7 @@ void amiPower(struct Ami* a) {
 	memset(a->slow, 0, sizeof(a->slow));
 	memset(a->picture, 0, sizeof(a->picture));
 	a->drives = a->drives ? a->drives : 1;
+	idePower(a);
 	chipsPower(a);
 	msm6242Power(&a->m.battery, a->startTime);
 	amiCpuPower(a);
@@ -228,7 +239,7 @@ void amiRunFrame(struct Ami* a) {
 
 // --- Save states: "arqAMI", a version and the model; the machine, the CPU and the memory it has
 
-enum { STATE_VERSION = 17, STATE_HEAD = 16 };
+enum { STATE_VERSION = 18, STATE_HEAD = 16 };
 
 size_t amiStateSize(const struct Ami* a) {
 	return STATE_HEAD + sizeof(a->m) + amiCpuStateSize() + amiModels[a->model].chipSize + amiModels[a->model].slowSize;
@@ -277,6 +288,7 @@ bool amiLoadState(struct Ami* a, const void* in, size_t size) {
 	}
 	chipsLoaded(a);
 	msm6242Loaded(&a->m.battery);
+	ideLoaded(a);
 	p += sizeof(a->m);
 	amiCpuStateLoad(p);
 	p += amiCpuStateSize();

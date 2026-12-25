@@ -9,6 +9,7 @@
 #include "chips.h"
 #include "cia.h"
 #include "disk.h"
+#include "ide.h"
 #include "msm6242.h"
 
 #include <stdbool.h>
@@ -57,6 +58,9 @@ struct Ami {
 	uint32_t romCrc;             // of the file, or of half of it when it's the same twice
 	struct ArqDisk* disks[AMI_DRIVES];
 	int drives;                  // how many are plugged in
+	uint8_t* hard;               // the hard disk's sectors, of 512 bytes, for the A600 and A1200: the caller's, NULL for none
+	uint32_t hardSectors;
+	bool hardWritten;            // set when one is written
 	bool unexpanded;             // without the slow memory, for the games it upsets; set before power
 	bool alone;                  // draws on the machine's own core, not on a second one
 	int64_t startTime;           // the battery clock's at power: seconds since 2000 began, where the player is
@@ -75,6 +79,7 @@ struct Ami {
 		struct Cia cia[2];
 		struct Msm6242 battery;  // the clock with a battery, and when it was last run
 		uint64_t batteryAt;
+		struct AmiIde ide;
 		uint8_t written[AMI_WRITTEN_MOST * 2];   // what's being written to a disk, put on its track in one piece
 	} m;
 	uint8_t chip[AMI_CHIP_MOST], slow[AMI_SLOW_MOST];

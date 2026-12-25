@@ -30,7 +30,7 @@ endif()
 add_subdirectory(arqulators)
 
 find_package(Threads REQUIRED)
-add_library(arq_ami STATIC src/ami/ami.c src/ami/chips.c src/ami/keyboard.c src/ami/cpu.c src/ami/cpu20.c)
+add_library(arq_ami STATIC src/ami/ami.c src/ami/chips.c src/ami/keyboard.c src/ami/ide.c src/ami/hard.c src/ami/cpu.c src/ami/cpu20.c)
 target_include_directories(arq_ami PUBLIC src)
 target_link_libraries(arq_ami PUBLIC arqulators-m68k arqulators-m68020 arqulators-cia arqulators-msm6242 arqulators-floppy arqulators-common Threads::Threads)
 target_compile_options(arq_ami PRIVATE -O3 -falign-functions=64)

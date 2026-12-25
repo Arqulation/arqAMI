@@ -141,6 +141,7 @@ void chipsPower(struct Ami* ami);
 bool chipsSixty(const struct Ami* ami);              // whether its fields are 60 Hz's now
 void chipsReset(struct Ami* ami);                    // the 68000's RESET, or the keyboard's
 void chipsRun(struct Ami* ami, uint64_t clock);      // up to a colour clock
+void chipsLevels(struct Ami* a);   // once something else has changed its interrupt line
 void chipsBehind(struct Ami* a);   // has a second core draw the frame that starts
 uint64_t chipsQuiet(const struct Ami* ami);           // the first one they may ask for an interrupt in
 // Runs on until the CPU has a slot on the chip bus, which is used up; from a colour clock on

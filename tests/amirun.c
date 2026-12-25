@@ -8,6 +8,7 @@
 //   MODEL=key   the machine, by amiModels' keys
 //   NTSC=1      a 60 Hz machine
 //   BARE=1      without the memory expansion
+//   HARD=file   the hard disk's sectors, for the A600 and A1200
 //   FRAMES=1    a line a frame: its number, its picture's CRC-32 and the PC
 //   INPUT="300+k40 310-k40 400+b16"  what is pressed and let go, and at which frame: a key (its raw code in
 //               hexadecimal), port 1's lines (a) or port 2's (b), or the mouse moving right (x) or down (y)
@@ -129,6 +130,12 @@ int main(int argc, char** argv) {
 	}
 	ami.unexpanded = getenv("BARE") != NULL;
 	ami.alone = getenv("ALONE") != NULL;
+	// HARD=file: a hard disk's sectors
+	if (getenv("HARD")) {
+		size_t length = 0;
+		ami.hard = readFile(getenv("HARD"), &length);
+		ami.hardSectors = ami.hard ? (uint32_t) (length / 512) : 0;
+	}
 	bool const eachFrame = getenv("FRAMES") != NULL, states = getenv("STATES") != NULL, unhashed = getenv("NOHASH") != NULL;
 	amiPower(&ami);
 	uint8_t* const state = malloc(amiStateSize(&ami));

@@ -57,7 +57,7 @@ void irqArrives(struct Ami* a) {
 
 static void levels(struct Ami* a, uint64_t slot) {
 	struct AmiChips* const c = &a->m.chips;
-	uint16_t const cias = (uint16_t) ((a->m.cia[0].irq ? INT_PORTS : 0) | (a->m.cia[1].irq ? INT_EXTER : 0));
+	uint16_t const cias = (uint16_t) ((a->m.cia[0].irq || ideAsks(a) ? INT_PORTS : 0) | (a->m.cia[1].irq ? INT_EXTER : 0));
 	c->intreq |= cias;
 	uint16_t const on = c->intena & INT_MASTER ? c->intreq & c->intena & 0x3FFF : 0;
 	uint8_t const level = on & INT_EXTER ? 6 : on & (INT_RBF | INT_SYNC) ? 5 : on & 15 * INT_SOUND ? 4 : on & (INT_COPPER | INT_VBLANK | INT_BLIT) ? 3 :
@@ -2165,6 +2165,7 @@ static void lineStart(struct Ami* a) {
 			behindGive();
 		}
 	}
+	ideLine(a);
 	ciasNext(a);
 	levels(a, a->m.chips.clock);
 	for (int i = 0; i < 4; i++) {
@@ -2796,6 +2797,8 @@ void ciasWrite(struct Ami* a, int which, unsigned reg, uint8_t data) {
 }
 
 // --- Power
+
+void chipsLevels(struct Ami* a) { levels(a, a->m.chips.clock); }
 
 void chipsFinish(struct Ami* a) {
 	behindEnd(a);
