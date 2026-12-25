@@ -230,6 +230,24 @@ static void disk(void) {
 		best = same > best ? same : best;
 	}
 	check("and read back the same", best, WORDS - 22);
+	// Two bits too many before a mark: the word they're in is stored, and the next one starts after the mark
+	static const uint16_t after[] = { 0x4489, 0x4489, 0x5512, 0x2AAA, 0x5554 };
+	for (uint32_t i = 0, last = 2; i < 5; last = after[i++]) {
+		amiWrite(&ami, FROM + 2 * (1500 + i), (uint16_t) (last << 14 | after[i] >> 2), 1, 1);
+	}
+	diskDma(FROM, 0xC000 | WORDS);
+	frames(9);
+	amiWrite(&ami, 0xDFF024, 0x4000, 1, 1);
+	uint32_t at = 0;
+	for (int t = 0; t < 12 && !at; t++) {
+		frames(1);
+		diskDma(TO, 0x8000 | WORDS);
+		frames(18);
+		for (uint32_t i = 0; i < WORDS - 4 && !at; i++) {
+			at = amiRead(&ami, TO + 2 * i, 1, 1) == 0x9122 ? TO + 2 * i : 0;
+		}
+	}
+	check("a mark in the middle of a word", at && amiRead(&ami, at + 2, 1, 1) == 0x4489 && amiRead(&ami, at + 4, 1, 1) == 0x5512, 1);
 	amiInsert(&ami, 0, NULL);
 	arqDiskClose(made);
 	frames(2);
@@ -316,6 +334,24 @@ static void lineEnd(void) {
 		at = (before & 0xFF) << 16 | (at & 0xFF) << 8 | (next & 0xFF);
 		check("the CPU's slots past the end of a line", at, first[n]);
 	}
+}
+
+// A display window from the first line, whose last is never reached
+static void windowWhole(void) {
+	amiPower(&ami);
+	amiWrite(&ami, 0xDFF08E, 0x0081, 1, 1);
+	amiWrite(&ami, 0xDFF090, 0x70C1, 1, 1);
+	frames(2);
+	while (ami.m.chips.v != 40) {
+		amiRead(&ami, 0xDFF006, 1, 1);
+	}
+	check("the window, open from line 0", ami.m.chips.windowOpen, 1);
+	amiWrite(&ami, 0xDFF08E, 0x5081, 1, 1);
+	frames(1);
+	while (ami.m.chips.v != 40) {
+		amiRead(&ami, 0xDFF006, 1, 1);
+	}
+	check("and closed before a later one", ami.m.chips.windowOpen, 0);
 }
 
 static void copperList(const uint16_t* list, uint32_t words) {
@@ -601,7 +637,8 @@ static void aga(void) {
 	ami.model = AMI_A1200;
 	amiPower(&ami);
 	frames(1);
-	check("Lisa's number", amiRead(&ami, 0xDFF07C, 1, 1) & 0xFF, 0xF8);
+	check("Alice's number, which some games want", amiRead(&ami, 0xDFF004, 1, 1) & 0x7F00, 0x2300);
+	check("Lisa's number", amiRead(&ami, 0xDFF07C, 1, 1), 0x00F8);
 	static const uint16_t set[][2] = { { 0x08E, 0x2C81 }, { 0x090, 0x2CC1 }, { 0x092, 0x38 }, { 0x094, 0xD0 }, { 0x108, 0 }, { 0x10A, 0 }, { 0x102, 0 } };
 	// (Each is a line's last: 40 bytes from its start, less the fetch's own)
 	static const struct { uint16_t mode, from; uint64_t want; } fetches[] = {
@@ -778,6 +815,7 @@ int main(void) {
 		}
 	}
 	copperRead();
+	windowWhole();
 	lineEnd();
 	busWord();
 	planeSlots();

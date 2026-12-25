@@ -221,13 +221,13 @@ static void diskCell(struct Ami* a, unsigned bit) {
 	if (c->diskShift == c->diskSync) {
 		raise(a, INT_SYNC);
 		if (c->adkcon & 0x400) {
-			// The next word starts here
-			c->diskBits = 0;
+			// The next word starts here. When it comes in the middle of one, as after a track's gap, that one is never stored
+			c->diskBits = c->diskBits == 16 ? 16 : 0;
 			if (c->diskWaiting) {
+				c->diskBits = 0;
 				c->diskWaiting = 0;
 				return;
 			}
-			c->diskBits = 16;
 		}
 	}
 	if (!(c->diskBits & 7)) {
@@ -1910,10 +1910,12 @@ static void eventCount(struct Ami* a, uint16_t h) {
 // the rest of the DMA, this sees the beam two clocks sooner
 static void windowLines(struct AmiChips* c) {
 	uint32_t const v = lineAhead(c);
+	// (A field starts with it closed, but it may open on its first line: vAmigaTS's diwv3)
+	c->windowOpen = c->windowOpen && v;
 	if (v == (uint32_t) (c->windowStart >> 8 | (c->windowHigh & 7) << 8)) {
 		c->windowOpen = 1;
 	}
-	if (!v || v == (uint32_t) (c->windowStop >> 8 | (c->windowHigh & 0x700))) {
+	if (v == (uint32_t) (c->windowStop >> 8 | (c->windowHigh & 0x700))) {
 		c->windowOpen = 0;
 	}
 }
@@ -2042,7 +2044,7 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	}
 	switch (reg) {
 	case 0x002: return (uint16_t) ((c->dmacon & 0x7FF) | c->blit.busy << 14 | c->blit.zero << 13);
-	case 0x004: return (uint16_t) (c->longField << 15 | (a->ntsc ? 0x1000 : 0) | (aga(a) ? 0x2200 : ecs(a) ? 0x2000 : 0) | beamRead(c) >> 16);
+	case 0x004: return (uint16_t) (c->longField << 15 | (a->ntsc ? 0x1000 : 0) | (aga(a) ? 0x2300 : ecs(a) ? 0x2000 : 0) | beamRead(c) >> 16);
 	case 0x006: return (uint16_t) beamRead(c);
 	case 0x00A: return portCount(a, 0);
 	case 0x00C: return portCount(a, 1);
@@ -2072,7 +2074,8 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	case 0x01E: return c->intreq;
 	case 0x07C:   // (the ECS's Denise only has the low half; the high one is what's on the bus)
 		if (ecs(a)) {
-			return (uint16_t) ((a->m.busDma ? a->m.bus & 0xFF00 : 0xFF00) | (aga(a) ? 0xF8 : 0xFC));
+			// (Lisa's has zeros there on an A1200, by which Kickstart knows how wide the memory is: vAmigaTS's deniseid)
+			return aga(a) ? 0x00F8 : (uint16_t) ((a->m.busDma ? a->m.bus & 0xFF00 : 0xFF00) | 0xFC);
 		}
 		break;
 	}
