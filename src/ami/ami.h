@@ -23,7 +23,7 @@ enum AmiModel { AMI_A500, AMI_A500PLUS, AMI_A600, AMI_A1200, AMI_CDTV, AMI_CD32,
 enum {
 	AMI_WIDTH = 4 * 188, AMI_HEIGHT = 2 * 288,
 	AMI_LINE_CLOCKS = 227, AMI_LINES_PAL = 313, AMI_LINES_NTSC = 263,   // (colour clocks; a long field's lines)
-	AMI_CHIP_MOST = 0x200000, AMI_SLOW_MOST = 0x180000, AMI_ROM_SIZE = 0x80000,
+	AMI_CHIP_MOST = 0x200000, AMI_SLOW_MOST = 0x180000, AMI_ROM_SIZE = 0x80000, AMI_FAST_MOST = 0x800000,
 	AMI_WRITTEN_MOST = 7168,   // (words: more than a turn of the disk)
 	AMI_DRIVES = 4, AMI_SOUND_MOST = 2048,
 };
@@ -61,6 +61,7 @@ struct Ami {
 	uint8_t* hard;               // the hard disk's sectors, of 512 bytes, for the A600 and A1200: the caller's, NULL for none
 	uint32_t hardSectors;
 	bool hardWritten;            // set when one is written
+	uint32_t fastSize;           // an expansion board's memory, 0 for none or 1, 2, 4 or 8 MB; set before power
 	bool unexpanded;             // without the slow memory, for the games it upsets; set before power
 	bool alone;                  // draws on the machine's own core, not on a second one
 	int64_t startTime;           // the battery clock's at power: seconds since 2000 began, where the player is
@@ -80,9 +81,11 @@ struct Ami {
 		struct Msm6242 battery;  // the clock with a battery, and when it was last run
 		uint64_t batteryAt;
 		struct AmiIde ide;
+		uint32_t fastAt;         // where the system has put the board's memory, 0 until it has
+		uint8_t fastLow, fastOff;   // the low half of that address, which is written first; off: told to go away
 		uint8_t written[AMI_WRITTEN_MOST * 2];   // what's being written to a disk, put on its track in one piece
 	} m;
-	uint8_t chip[AMI_CHIP_MOST], slow[AMI_SLOW_MOST];
+	uint8_t chip[AMI_CHIP_MOST], slow[AMI_SLOW_MOST], fast[AMI_FAST_MOST];
 	uint64_t quietTo, plainTo;                  // the colour clock until which the chips ask for no interrupt, and only fetch
 	                                            // bitplanes (0: not known)
 
@@ -109,6 +112,11 @@ enum { AMI_SOUND_HZ = 48000 };
 size_t amiStateSize(const struct Ami* ami);
 bool amiSaveState(const struct Ami* ami, void* out);
 bool amiLoadState(struct Ami* ami, const void* in, size_t size);
+
+// The board's memory at an address, NULL when it's something else
+static inline uint8_t* amiFast(struct Ami* a, uint32_t address) {
+	return a->m.fastAt && address - a->m.fastAt < a->fastSize ? a->fast + (address - a->m.fastAt) : NULL;
+}
 
 // The 68000 (cpu.c)
 void amiCpuPower(struct Ami* ami);

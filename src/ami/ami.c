@@ -78,6 +78,26 @@ static uint8_t* ramAt(struct Ami* a, uint32_t address) {
 	return address >= 0xC00000 && address - 0xC00000 < info->slowSize && !a->unexpanded ? a->slow + (address - 0xC00000) : NULL;
 }
 
+// A board of memory the system finds for itself, as the Hardware Reference Manual has it: what it is at $E80000, half a
+// byte at a time and all but the first byte with its bits the other way, until it's told its place
+static bool boardAt(const struct Ami* a, uint32_t address) {
+	return a->fastSize && !a->m.fastAt && !a->m.fastOff && address >> 16 == 0xE8;
+}
+static uint16_t boardRead(const struct Ami* a, uint32_t address) {
+	unsigned const megabytes = a->fastSize >> 20, size = megabytes == 8 ? 0 : megabytes == 4 ? 7 : megabytes == 2 ? 6 : 5;
+	uint8_t const what[8] = { (uint8_t) (0xE0 | size), 1, 0x80, 0, 0x07, 0xDB, 0, 0 };   // (its maker's number is the one kept for tests)
+	unsigned const at = address >> 2 & 0x3F;
+	uint8_t const v = at < 8 ? what[at] : 0, half = address & 2 ? v & 15 : v >> 4;
+	return (uint16_t) ((at && at != 16 ? half ^ 15 : half) << 12 | 0xFFF);
+}
+static void boardWrite(struct Ami* a, uint32_t address, uint8_t v) {
+	switch (address & 0x7E) {
+	case 0x48: a->m.fastAt = (uint32_t) ((v & 0xF0) | a->m.fastLow) << 16; break;
+	case 0x4A: a->m.fastLow = v >> 4; break;
+	case 0x4C: a->m.fastOff = 1; break;
+	}
+}
+
 // The word of an access of the 68000's stays on the chip bus until the next one there, its own or DMA's
 static uint16_t chipBus(struct Ami* a, uint16_t data) {
 	a->m.busDma = 0;
@@ -124,6 +144,10 @@ uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
 		const uint8_t* const p = a->rom + (address & (AMI_ROM_SIZE - 1));
 		return (uint16_t) (p[0] << 8 | p[1]);
 	}
+	const uint8_t* const fast = amiFast(a, address);
+	if (fast) {
+		return (uint16_t) (fast[0] << 8 | fast[1]);
+	}
 	const uint8_t* const p = ramAt(a, address);
 	if (p) {
 		waitChips(a);
@@ -150,6 +174,9 @@ uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
 		}
 		return data;
 	}
+	if (boardAt(a, address)) {
+		return boardRead(a, address);
+	}
 	if (ideAt(a, address)) {
 		chipsRun(a, a->m.clock / 2);
 		uint16_t const data = ideRead(a, address, upper);
@@ -165,8 +192,16 @@ uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
 
 void amiWrite(struct Ami* a, uint32_t address, uint16_t data, bool upper, bool lower) {
 	a->quietTo = a->plainTo = 0;
-	uint8_t* const p = ramAt(a, address);
-	if (p) {
+	uint8_t* const fast = amiFast(a, address);
+	uint8_t* const p = fast ? fast : ramAt(a, address);
+	if (fast) {
+		if (upper) {
+			p[0] = (uint8_t) (data >> 8);
+		}
+		if (lower) {
+			p[1] = (uint8_t) data;
+		}
+	} else if (p) {
 		// (Under the ROM too: only reads see it)
 		waitChips(a);
 		chipBus(a, data);
@@ -188,6 +223,10 @@ void amiWrite(struct Ami* a, uint32_t address, uint16_t data, bool upper, bool l
 		waitChips(a);
 		chipBus(a, data);
 		chipsWrite(a, address & 0x1FE, data);
+	} else if (boardAt(a, address)) {
+		if (upper) {
+			boardWrite(a, address, (uint8_t) (data >> 8));
+		}
 	} else if (ideAt(a, address)) {
 		chipsRun(a, a->m.clock / 2);
 		ideWrite(a, address, data, upper, lower);
@@ -204,6 +243,7 @@ void amiPower(struct Ami* a) {
 	memset(&a->m, 0, sizeof(a->m));
 	memset(a->chip, 0, sizeof(a->chip));
 	memset(a->slow, 0, sizeof(a->slow));
+	memset(a->fast, 0, a->fastSize);
 	memset(a->picture, 0, sizeof(a->picture));
 	a->drives = a->drives ? a->drives : 1;
 	idePower(a);
@@ -242,7 +282,7 @@ void amiRunFrame(struct Ami* a) {
 enum { STATE_VERSION = 18, STATE_HEAD = 16 };
 
 size_t amiStateSize(const struct Ami* a) {
-	return STATE_HEAD + sizeof(a->m) + amiCpuStateSize() + amiModels[a->model].chipSize + amiModels[a->model].slowSize;
+	return STATE_HEAD + sizeof(a->m) + amiCpuStateSize() + amiModels[a->model].chipSize + amiModels[a->model].slowSize + a->fastSize;
 }
 
 static void stateHead(const struct Ami* a, uint8_t* head) {
@@ -251,7 +291,7 @@ static void stateHead(const struct Ami* a, uint8_t* head) {
 	head[8] = STATE_VERSION;
 	head[9] = (uint8_t) a->model;
 	head[10] = a->ntsc;
-	head[11] = a->unexpanded;
+	head[11] = (uint8_t) (a->unexpanded | a->fastSize >> 20 << 1);
 	memcpy(head + 12, &a->romCrc, 4);
 }
 
@@ -265,6 +305,7 @@ bool amiSaveState(const struct Ami* a, void* out) {
 	p += amiCpuStateSize();
 	memcpy(p, a->chip, amiModels[a->model].chipSize);
 	memcpy(p + amiModels[a->model].chipSize, a->slow, amiModels[a->model].slowSize);
+	memcpy(p + amiModels[a->model].chipSize + amiModels[a->model].slowSize, a->fast, a->fastSize);
 	return true;
 }
 
@@ -294,5 +335,7 @@ bool amiLoadState(struct Ami* a, const void* in, size_t size) {
 	p += amiCpuStateSize();
 	memcpy(a->chip, p, amiModels[a->model].chipSize);
 	memcpy(a->slow, p + amiModels[a->model].chipSize, amiModels[a->model].slowSize);
+	memcpy(a->fast, p + amiModels[a->model].chipSize + amiModels[a->model].slowSize, a->fastSize);
+	a->m.fastAt &= 0xFF0000;
 	return true;
 }

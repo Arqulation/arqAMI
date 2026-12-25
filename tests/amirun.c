@@ -8,6 +8,7 @@
 //   MODEL=key   the machine, by amiModels' keys
 //   NTSC=1      a 60 Hz machine
 //   BARE=1      without the memory expansion
+//   FAST=8      megabytes of memory on an expansion board
 //   HARD=file   the hard disk's sectors, for the A600 and A1200
 //   FRAMES=1    a line a frame: its number, its picture's CRC-32 and the PC
 //   INPUT="300+k40 310-k40 400+b16"  what is pressed and let go, and at which frame: a key (its raw code in
@@ -130,6 +131,7 @@ int main(int argc, char** argv) {
 	}
 	ami.unexpanded = getenv("BARE") != NULL;
 	ami.alone = getenv("ALONE") != NULL;
+	ami.fastSize = getenv("FAST") ? (uint32_t) atoi(getenv("FAST")) << 20 : 0;
 	// HARD=file: a hard disk's sectors
 	if (getenv("HARD")) {
 		size_t length = 0;

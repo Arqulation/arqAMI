@@ -30,15 +30,19 @@ static inline void aligned(void) {
 	cpu20.half = 0;
 }
 
+enum { FAST_CLOCKS = 3 };  // (memory of 32 bits that never has it wait)
 enum { ROM_CLOCKS = 6 };   // (a guess: with Gayle's waits. Not measured)
 
 // Within a longword
 static uint32_t cycleRead(unsigned size, uint32_t address) {
 	uint32_t const whole = address & 0xFFFFFC;
 	unsigned const shift = 8 * (4 - (address & 3) - size);
-	const uint8_t* const p = amiWide(machine, whole, true);
+	const uint8_t* const fast = amiFast(machine, whole);
+	const uint8_t* const p = fast ? fast : amiWide(machine, whole, true);
 	if (p) {
-		if (whole >= 0x200000 || amiOverlaid(machine)) {
+		if (fast) {
+			idle(FAST_CLOCKS);
+		} else if (whole >= 0x200000 || amiOverlaid(machine)) {
 			idle(ROM_CLOCKS);
 		} else {
 			aligned();
@@ -62,6 +66,14 @@ static uint32_t cycleRead(unsigned size, uint32_t address) {
 }
 
 static void cycleWrite(unsigned size, uint32_t address, uint32_t data) {
+	uint8_t* const fast = amiFast(machine, address & 0xFFFFFC);
+	if (fast) {
+		idle(FAST_CLOCKS);
+		for (unsigned i = 0; i < size; i++) {
+			fast[(address & 3) + i] = (uint8_t) (data >> 8 * (size - 1 - i));
+		}
+		return;
+	}
 	uint8_t* const p = amiWide(machine, address & 0xFFFFFC, false);
 	aligned();
 	if (p) {
