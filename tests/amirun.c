@@ -11,6 +11,9 @@
 //   FRAMES=1    a line a frame: its number, its picture's CRC-32 and the PC
 //   INPUT="300+k40 310-k40 400+b16"  what is pressed and let go, and at which frame: a key (its raw code in
 //               hexadecimal), port 1's lines (a) or port 2's (b), or the mouse moving right (x) or down (y)
+//   SPARE=file,file…  disks for the first drive: INPUT's 500-d0 takes out what's in it and 550+d1 puts the first of them
+//               in (+d0 the one it began with)
+//   REGS=1      the chips' and the processor's main registers, at the end
 //   DUMP=file   the chip memory and then the slow, at the end
 //   NOHASH=1    only the last picture is looked at, to time the machine
 //   STATES=1    saves and loads a state every 10 frames, through a machine filled with other bytes
@@ -55,6 +58,8 @@ static void writePicture(const char* path) {
 	fclose(f);
 }
 
+static struct ArqDisk* spare[AMI_DRIVES];   // the first drive's disk and SPARE's
+
 static void giveInput(const char* p, int frame) {
 	int at, used;
 	char sign, what;
@@ -67,7 +72,9 @@ static void giveInput(const char* p, int frame) {
 		if (at != frame) {
 			continue;
 		}
-		if (what == 'k') {
+		if (what == 'd') {
+			amiInsert(&ami, 0, down && n >= 0 && n < AMI_DRIVES ? spare[n] : NULL);
+		} else if (what == 'k') {
 			uint8_t const bit = (uint8_t) (1 << (n & 7));
 			ami.input.keys[n >> 3 & 15] = (uint8_t) (down ? ami.input.keys[n >> 3 & 15] | bit : ami.input.keys[n >> 3 & 15] & ~bit);
 		} else if (what == 'a' || what == 'b') {
@@ -107,6 +114,13 @@ int main(int argc, char** argv) {
 		amiInsert(&ami, ami.drives++, data ? arqDiskOpen(data, size) : NULL);
 		free(data);
 	}
+	spare[0] = ami.disks[0];
+	int spares = 1;
+	for (char* name = getenv("SPARE") ? strtok(getenv("SPARE"), ",") : NULL; name && spares < AMI_DRIVES; name = strtok(NULL, ",")) {
+		data = readFile(name, &size);
+		spare[spares++] = data ? arqDiskOpen(data, size) : NULL;
+		free(data);
+	}
 	ami.ntsc = getenv("NTSC") != NULL;
 	for (int i = 0; i < AMI_MODELS; i++) {
 		ami.model = getenv("MODEL") && !strcmp(getenv("MODEL"), amiModels[i].key) ? (enum AmiModel) i : ami.model;
@@ -138,6 +152,19 @@ int main(int argc, char** argv) {
 		sound = crc32(sound, (const Bytef*) ami.samples, (uInt) ami.soundFrames * 4);
 		if (eachFrame) {
 			printf("%d %08lx %06x\n", frame, last, (unsigned) amiCpuPc());
+		}
+	}
+	if (getenv("REGS")) {
+		const struct AmiChips* const c = &ami.m.chips;
+		printf("con %04x %04x %04x %04x fmode %04x dma %04x int %04x %04x window %04x %04x fetch %04x %04x copper %06x %06x now %06x beam %d %d\n", c->con0, c->con1,
+			c->con2, c->con3, c->lisa.fmode, c->dmacon, c->intena, c->intreq, c->windowStart, c->windowStop, c->fetchStart, c->fetchStop,
+			(unsigned) c->copStart[0], (unsigned) c->copStart[1], (unsigned) c->copPointer, c->v, c->h);
+		uint32_t cpu[4096];
+		if (amiCpuStateSize() <= sizeof(cpu)) {   // (both processors' begin with D0 to D7 and A0 to A7)
+			amiCpuStateSave((uint8_t*) cpu);
+			for (int i = 0; i < 16; i++) {
+				printf("%c%d %08x%c", i < 8 ? 'd' : 'a', i & 7, (unsigned) cpu[i], (i & 7) == 7 ? '\n' : ' ');
+			}
 		}
 	}
 	FILE* const dump = getenv("DUMP") ? fopen(getenv("DUMP"), "wb") : NULL;
