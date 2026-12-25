@@ -277,3 +277,93 @@ void hardFinish(struct AmiHard* h) {
 	}
 	sumAll(h, h->root);
 }
+
+// --- Reading one back
+
+static const uint8_t* viewed(const struct HardView* v, uint32_t n) { return v->sector(v->with, v->volume + (n < v->blocks ? n : 0)); }
+
+struct Walk {
+	const struct HardView* view;
+	void (*file)(void*, const char*, uint32_t, uint32_t);
+	void* with;
+	uint32_t left;                 // the headers it may still look at
+	char path[HARD_PATH];
+};
+
+static void walk(struct Walk* w, uint32_t folder, size_t length, int depth) {
+	for (unsigned i = 0; i < TABLE; i++) {
+		for (uint32_t n = get(viewed(w->view, folder), ENTRIES + i); n > 1 && n < w->view->blocks && w->left; ) {
+			w->left--;
+			const uint8_t* const b = viewed(w->view, n);
+			uint32_t const next = get(b, CHAIN), size = get(b, BYTES);
+			int32_t const kind = (int32_t) get(b, KIND);
+			size_t const name = b[4 * TITLE] <= NAME ? b[4 * TITLE] : NAME;
+			if (get(b, 0) == HEADER && length + name + 2 < HARD_PATH) {
+				memcpy(w->path + length, b + 4 * TITLE + 1, name);
+				w->path[length + name] = 0;
+				if (kind == FILE_) {
+					w->file(w->with, w->path, n, size);
+				} else if (kind == FOLDER && depth < 24) {
+					w->path[length + name] = '/';
+					walk(w, n, length + name + 1, depth + 1);
+				}
+			}
+			n = next;
+		}
+	}
+}
+
+void hardFiles(const struct HardView* v, void (*file)(void*, const char*, uint32_t, uint32_t), void* with) {
+	struct Walk w = { .view = v, .file = file, .with = with, .left = v->blocks };
+	walk(&w, v->root, 0, 0);
+}
+
+// Its blocks in order: what's done with each, until that's false
+static bool blocksOf(const struct HardView* v, uint32_t header, bool (*each)(void*, uint32_t), void* with) {
+	uint32_t list = header;
+	for (uint32_t left = v->blocks / TABLE + 2; list > 1 && list < v->blocks && left; left--) {
+		for (unsigned i = 0; i < TABLE; i++) {
+			uint32_t const n = get(viewed(v, list), ENTRIES + TABLE - 1 - i);
+			if (n < 2 || n >= v->blocks) {
+				break;
+			}
+			if (!each(with, n)) {
+				return false;
+			}
+		}
+		list = get(viewed(v, list), EXTENSION);
+		if (list && !each(with, 0)) {
+			return false;
+		}
+	}
+	return true;
+}
+
+struct Read { const struct HardView* view; uint8_t* out; uint32_t at, size; };
+static bool readOne(void* with, uint32_t n) {
+	struct Read* const r = with;
+	uint32_t const left = r->size - r->at, some = left < SECTOR ? left : SECTOR;
+	if (n) {
+		memcpy(r->out + r->at, viewed(r->view, n), some);
+		r->at += some;
+	}
+	return r->at < r->size;
+}
+
+bool hardRead(const struct HardView* v, uint32_t header, uint8_t* out, uint32_t size) {
+	struct Read r = { v, out, 0, size };
+	if (size) {
+		blocksOf(v, header, readOne, &r);
+	}
+	return r.at == size;
+}
+
+static bool untouched(void* with, uint32_t n) {
+	const struct HardView* const v = with;
+	uint32_t const sector = v->volume + n;
+	return !n || !(v->touched[sector >> 3] >> (sector & 7) & 1);
+}
+bool hardTouched(const struct HardView* v, uint32_t header) {
+	struct HardView same = *v;
+	return !blocksOf(v, header, untouched, &same);
+}

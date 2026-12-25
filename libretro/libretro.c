@@ -8,6 +8,7 @@
 #include "options.h"
 #include "osk.h"
 #include "ami/ami.h"
+#include "ami/whdload.h"
 
 #include <file/archive_file.h>
 #include <file/file_path.h>
@@ -34,7 +35,7 @@ static bool loaded;
 static uint32_t shown[AMI_WIDTH * AMI_HEIGHT];   // the picture with the keyboard over it
 
 #define DISK_EXTENSIONS "adf|ipf"
-#define GAME_FILES DISK_EXTENSIONS "|m3u"
+#define GAME_FILES DISK_EXTENSIONS "|m3u|lha"
 
 // --- The options
 
@@ -61,7 +62,7 @@ static const struct KeysName keyNames[] = {
 
 static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_ami_model", "Machine", NULL,
-		"The Amiga 500 runs most floppy games. The 500+ and the 600 have more of their memory where the chips reach it, "
+		"The Amiga 500 runs most floppy games. Hard-disk games (.lha) always have the 1200, or the 600 if that's chosen. The 500+ and the 600 have more of their memory where the chips reach it, "
 		"and a newer Kickstart that some older games don't start with. The 1200 is for games marked AGA or A1200. "
 		"Applies when a game is loaded.",
 		NULL, "system", { { "a500", "Amiga 500" }, { "a500plus", "Amiga 500+" }, { "a600", "Amiga 600" }, { "a1200", "Amiga 1200" }, { NULL, NULL } }, "a500" },
@@ -72,6 +73,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"More drives hold the game's next disks, for games that look for them there. Each takes some memory, and a few "
 		"games won't start with more than one. Applies on Restart.",
 		NULL, "system", { { "1", "1" }, { "2", "2" }, { "3", "3" }, { "4", "4" }, { NULL, NULL } }, "1" },
+	{ "arq_ami_fast", "Fast Memory", NULL,
+		"An expansion board of memory that only the processor uses. Hard-disk games (.lha) mostly need it; floppy games "
+		"don't, and a few won't start with it. Applies when a game is loaded.",
+		NULL, "system", { { "auto", "Auto (8 MB for hard-disk games)" }, { "0", "None" }, { "1", "1 MB" }, { "2", "2 MB" }, { "4", "4 MB" }, { "8", "8 MB" }, { NULL, NULL } }, "auto" },
 	{ "arq_ami_expansion", "Memory Expansion", NULL,
 		"The 512 KB most A500s had added, which later games need. Some early games only start without it. The other "
 		"machines go without. Applies on Restart.",
@@ -378,6 +383,8 @@ static void tellSpeed(void) {
 	}
 }
 
+static void hardFrame(void);
+
 void retro_run(void) {
 	input_poll_cb();
 	bool updated = false;
@@ -392,6 +399,9 @@ void retro_run(void) {
 		turning |= ami.m.chips.drive[i].motor;
 	}
 	disksFrame(turning);
+	if (ami.hard) {
+		hardFrame();
+	}
 	audio_batch_cb(ami.samples, (size_t) ami.soundFrames);
 	if (oskOpen()) {
 		drawKeyboard();
@@ -524,6 +534,100 @@ static int64_t playersTime(void) {
 	return (((365 * years + (years + 3) / 4 + t->tm_yday) * 24 + t->tm_hour) * 60 + t->tm_min) * 60 + (t->tm_sec < 60 ? t->tm_sec : 59);
 }
 
+// --- A hard-disk game, and the files it changes, which are kept in the save folder
+
+static struct WhdGame whd;
+static char hardPath[4096];
+static uint8_t* hardKept;
+static size_t hardKeptSize;
+static uint32_t hardSeen, hardSaved;
+static int hardQuiet;
+
+static uint8_t* systemFile(void* with, const char* name, size_t* size) { (void) with; return arqSystemFile(environ_cb, name, size); }
+static const uint8_t* hardSector(const void* with, uint32_t sector) { return ideSector(with, sector); }
+
+static void hardKeep(void) {
+	hardSaved = ami.hardWrites;
+	size_t size = 0;
+	uint8_t* const now = whdSaves(&whd, hardSector, &ami, &size);
+	if (!now || !hardPath[0] || (size == hardKeptSize && !memcmp(now, hardKept, size))) {
+		free(now);
+		return;
+	}
+	// (Beside the old one until it's whole)
+	char fresh[sizeof(hardPath) + 4];
+	snprintf(fresh, sizeof(fresh), "%s.new", hardPath);
+	FILE* const f = fopen(fresh, "wb");
+	bool good = f && fwrite(now, 1, size, f) == size;
+	good = f && !fclose(f) && good;
+	if (good) {
+		#ifdef _WIN32
+		remove(hardPath);
+		#endif
+		good = !rename(fresh, hardPath);
+	}
+	if (!good) {
+		remove(fresh);
+		if (logger) {
+			logger(RETRO_LOG_ERROR, "arqAMI: can't write %s\n", hardPath);
+		}
+	}
+	free(hardKept);
+	hardKept = now;
+	hardKeptSize = size;
+}
+
+// Once a second has gone by without a write
+static void hardFrame(void) {
+	if (ami.hardWrites != hardSeen) {
+		hardSeen = ami.hardWrites;
+		hardQuiet = 0;
+	} else if (ami.hardWrites != hardSaved && ++hardQuiet == 50) {
+		hardKeep();
+	}
+}
+
+static void hardClose(void) {
+	if (ami.hard && ami.hardWrites != hardSaved) {
+		hardKeep();
+	}
+	amiHard(&ami, NULL, 0, NULL);
+	whdFree(&whd);
+	free(hardKept);
+	hardKept = NULL;
+	hardKeptSize = 0;
+}
+
+static bool hardOpen(const struct retro_game_info* game) {
+	const char* folder = NULL;
+	hardPath[0] = 0;
+	if (game->path && environ_cb(RETRO_ENVIRONMENT_GET_SAVE_DIRECTORY, &folder) && folder) {
+		const char* name = game->path;
+		for (const char* p = name; *p; p++) {
+			name = *p == '/' || *p == '\\' ? p + 1 : name;
+		}
+		const char* const dot = strrchr(name, '.');
+		snprintf(hardPath, sizeof(hardPath), "%s/%.*s.hdsaves", folder, dot ? (int) (dot - name) : (int) strlen(name), name);
+		hardKept = arqReadFile(hardPath, &hardKeptSize);
+	}
+	size_t size = game->size;
+	uint8_t* const read = game->data ? NULL : arqReadFile(game->path, &size);
+	const uint8_t* const archive = game->data ? game->data : read;
+	bool const good = archive && whdMake(&whd, archive, size, systemFile, NULL, hardKept, hardKept ? hardKeptSize : 0);
+	free(read);
+	if (!good) {
+		arqLoadError(environ_cb, logger, "arqAMI", "%s", archive ? whd.problem : "the archive can't be read");
+		free(hardKept);
+		hardKept = NULL;
+		hardKeptSize = 0;
+		return false;
+	}
+	amiHard(&ami, whd.disk.data, whd.disk.sectors, whd.touched);
+	hardSeen = hardSaved = ami.hardWrites;
+	hardQuiet = 0;
+	return true;
+}
+
 bool retro_load_game(const struct retro_game_info* game) {
 	enum retro_pixel_format format = RETRO_PIXEL_FORMAT_XRGB8888;
 	if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format)) {
@@ -531,6 +635,10 @@ bool retro_load_game(const struct retro_game_info* game) {
 	}
 	optionsRefresh(environ_cb);
 	chooseModel();
+	bool const hard = game && game->path && arqHasExtension(game->path, "lha");
+	ami.model = hard && ami.model != AMI_A600 ? AMI_A1200 : ami.model;
+	const char* const fast = optionValue(environ_cb, "arq_ami_fast");
+	ami.fastSize = !fast || !strcmp(fast, "auto") ? (hard ? 8u << 20 : 0) : (uint32_t) atoi(fast) << 20;
 	ami.ntsc = optionIs(environ_cb, "arq_ami_region", "ntsc");
 	ami.drives = drives();
 	ami.unexpanded = optionIs(environ_cb, "arq_ami_expansion", "disabled");
@@ -538,7 +646,11 @@ bool retro_load_game(const struct retro_game_info* game) {
 		arqLoadError(environ_cb, logger, "arqAMI", "the %s's %s isn't in the system folder", amiModels[ami.model].name, romNames[ami.model]);
 		return false;
 	}
-	if (game) {
+	if (hard) {
+		if (!hardOpen(game)) {
+			return false;
+		}
+	} else if (game) {
 		struct DisksGame const how = { .extensions = DISK_EXTENSIONS, .cylinders = ARQ_DISK_CYLINDERS, .heads = 2, .insert = putDisk,
 			.blank = blankDisk(), .blankSize = BLANK_SIZE,
 			.more = (unsigned) ami.drives - 1, .insertMore = putMore };
@@ -570,6 +682,7 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 }
 
 void retro_unload_game(void) {
+	hardClose();
 	disksClose();
 	loaded = false;
 }

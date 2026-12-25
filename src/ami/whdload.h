@@ -1,0 +1,29 @@
+/* Copyright (c) 2026 Magnominus
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+#ifndef AMI_WHDLOAD_H
+#define AMI_WHDLOAD_H
+
+// A hard-disk game's archive made into a disk that starts it with WHDLoad, which the player has in the system folder
+// with the Kickstarts some games ask for; and what the game writes there, to keep and put back.
+
+#include "hard.h"
+
+struct WhdGame {
+	struct AmiHard disk;
+	uint8_t* touched;              // a bit for each sector that's written since
+	struct WhdFile { char* path; uint32_t header, size; bool kept, seen; }* files;   // those it was made with; kept: saved before
+	size_t count, room;
+	const char* problem;           // why whdMake failed
+	char slave[HARD_PATH], options[HARD_PATH];
+};
+
+// A file of the system folder's, for the caller to free, or NULL
+typedef uint8_t* (*WhdSystem)(void* with, const char* name, size_t* size);
+
+bool whdMake(struct WhdGame* game, const uint8_t* archive, size_t size, WhdSystem system, void* with, const uint8_t* saves, size_t savesSize);
+// All that's been changed on it since the archive, for the next whdMake: NULL when nothing has. The caller's to free
+uint8_t* whdSaves(struct WhdGame* game, const uint8_t* (*sector)(const void* with, uint32_t sector), const void* with, size_t* size);
+void whdFree(struct WhdGame* game);
+
+#endif

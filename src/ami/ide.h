@@ -11,6 +11,14 @@
 
 struct Ami;
 
+// What's written on the disk is kept apart from it, for the save states to have. Past so many sectors it goes on the
+// disk itself, and loading an older state doesn't take that back
+enum { IDE_KEPT = 2048 };
+struct AmiKept {
+	uint32_t count, at[IDE_KEPT];
+	uint8_t data[IDE_KEPT][512];
+};
+
 enum { IDE_SECTOR = 512, IDE_MOST = 16 };   // (IDE_MOST: the sectors to an interrupt at most)
 
 // In save states
@@ -31,6 +39,7 @@ uint16_t ideRead(struct Ami* ami, uint32_t address, bool upper);
 void ideWrite(struct Ami* ami, uint32_t address, uint16_t data, bool upper, bool lower);
 void ideLine(struct Ami* ami);               // at the start of each of the picture's lines
 bool ideAsks(const struct Ami* ami);         // whether it holds the interrupt line it shares with CIA A
+const uint8_t* ideSector(const struct Ami* ami, uint32_t sector);   // as it is now
 void ideLoaded(struct Ami* ami);
 
 #endif

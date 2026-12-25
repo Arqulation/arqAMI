@@ -9,6 +9,7 @@
 //   NTSC=1      a 60 Hz machine
 //   BARE=1      without the memory expansion
 //   FAST=8      megabytes of memory on an expansion board
+//   WHD=file    a hard-disk game's .lha, with SYSTEM=folder for WHDLoad and SAVES=file for the files it changes
 //   HARD=file   the hard disk's sectors, for the A600 and A1200
 //   FRAMES=1    a line a frame: its number, its picture's CRC-32 and the PC
 //   INPUT="300+k40 310-k40 400+b16"  what is pressed and let go, and at which frame: a key (its raw code in
@@ -21,6 +22,7 @@
 //   TIMES=1     how long the frames took: a line for every 250 of them, their average and their slowest
 //   STATES=1    saves and loads a state every 10 frames, through a machine filled with other bytes
 #include "ami/ami.h"
+#include "ami/whdload.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -89,6 +91,13 @@ static void giveInput(const char* p, int frame) {
 	}
 }
 
+static uint8_t* systemFile(void* with, const char* name, size_t* size) {
+	char path[4096];
+	snprintf(path, sizeof(path), "%s/%s", (const char*) with, name);
+	return readFile(path, size);
+}
+static const uint8_t* hardSector(const void* with, uint32_t sector) { return ideSector(with, sector); }
+
 int main(int argc, char** argv) {
 	if (argc < 4) {
 		fprintf(stderr, "amirun <kickstart> <disk.adf or -> <frames> [picture.ppm]\n");
@@ -132,11 +141,26 @@ int main(int argc, char** argv) {
 	ami.unexpanded = getenv("BARE") != NULL;
 	ami.alone = getenv("ALONE") != NULL;
 	ami.fastSize = getenv("FAST") ? (uint32_t) atoi(getenv("FAST")) << 20 : 0;
+	// WHD=archive, SYSTEM=folder: a hard-disk game, and SAVES=file for what it changes, read if it's there and written
+	static struct WhdGame whd;
+	if (getenv("WHD")) {
+		size_t length = 0, kept = 0;
+		uint8_t* const archive = readFile(getenv("WHD"), &length);
+		uint8_t* const saves = getenv("SAVES") ? readFile(getenv("SAVES"), &kept) : NULL;
+		if (!archive || !whdMake(&whd, archive, length, systemFile, getenv("SYSTEM") ? getenv("SYSTEM") : ".", saves, saves ? kept : 0)) {
+			printf("no game: %s\n", archive ? whd.problem : "can't read it");
+			return 1;
+		}
+		free(archive);
+		free(saves);
+		printf("slave %s%s, %u sectors\n", whd.slave, whd.options, whd.disk.sectors);
+		amiHard(&ami, whd.disk.data, whd.disk.sectors, whd.touched);
+	}
 	// HARD=file: a hard disk's sectors
 	if (getenv("HARD")) {
 		size_t length = 0;
-		ami.hard = readFile(getenv("HARD"), &length);
-		ami.hardSectors = ami.hard ? (uint32_t) (length / 512) : 0;
+		uint8_t* const sectors = readFile(getenv("HARD"), &length);
+		amiHard(&ami, sectors, (uint32_t) (length / 512), NULL);
 	}
 	bool const eachFrame = getenv("FRAMES") != NULL, states = getenv("STATES") != NULL, unhashed = getenv("NOHASH") != NULL;
 	amiPower(&ami);
@@ -204,6 +228,17 @@ int main(int argc, char** argv) {
 	printf("picture %08lx all %08lx sound %08lx memory %08lx pc %06x\n", last, pictures, sound, memory, (unsigned) amiCpuPc());
 	if (argc > 4) {
 		writePicture(argv[4]);
+	}
+	if (getenv("SAVES") && ami.hard) {
+		size_t length = 0;
+		uint8_t* const saves = whdSaves(&whd, hardSector, &ami, &length);
+		FILE* const f = saves ? fopen(getenv("SAVES"), "wb") : NULL;
+		if (f) {
+			fwrite(saves, 1, length, f);
+			fclose(f);
+		}
+		printf("saves %zu bytes, %u sectors written\n", length, ami.hardWrites);
+		free(saves);
 	}
 	for (int i = 0; i < ami.drives; i++) {
 		struct ArqDisk* const disk = ami.disks[i];

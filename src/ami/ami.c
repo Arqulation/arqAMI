@@ -52,6 +52,13 @@ void amiInsert(struct Ami* a, int drive, struct ArqDisk* disk) {
 	}
 }
 
+void amiHard(struct Ami* a, uint8_t* data, uint32_t sectors, uint8_t* touched) {
+	a->hard = data;
+	a->hardSectors = data ? sectors : 0;
+	a->hardTouched = touched;
+	memset(&a->kept, 0, sizeof(a->kept));
+}
+
 // --- The 68000's bus
 
 static bool overlay(const struct Ami* a) { return ciaPortA(&a->m.cia[0]) & 1; }
@@ -282,7 +289,8 @@ void amiRunFrame(struct Ami* a) {
 enum { STATE_VERSION = 18, STATE_HEAD = 16 };
 
 size_t amiStateSize(const struct Ami* a) {
-	return STATE_HEAD + sizeof(a->m) + amiCpuStateSize() + amiModels[a->model].chipSize + amiModels[a->model].slowSize + a->fastSize;
+	return STATE_HEAD + sizeof(a->m) + amiCpuStateSize() + amiModels[a->model].chipSize + amiModels[a->model].slowSize + a->fastSize +
+		(a->hard ? sizeof(a->kept) : 0);
 }
 
 static void stateHead(const struct Ami* a, uint8_t* head) {
@@ -291,6 +299,7 @@ static void stateHead(const struct Ami* a, uint8_t* head) {
 	head[8] = STATE_VERSION;
 	head[9] = (uint8_t) a->model;
 	head[10] = a->ntsc;
+	head[10] |= (uint8_t) (a->hard ? 2 : 0);
 	head[11] = (uint8_t) (a->unexpanded | a->fastSize >> 20 << 1);
 	memcpy(head + 12, &a->romCrc, 4);
 }
@@ -306,6 +315,9 @@ bool amiSaveState(const struct Ami* a, void* out) {
 	memcpy(p, a->chip, amiModels[a->model].chipSize);
 	memcpy(p + amiModels[a->model].chipSize, a->slow, amiModels[a->model].slowSize);
 	memcpy(p + amiModels[a->model].chipSize + amiModels[a->model].slowSize, a->fast, a->fastSize);
+	if (a->hard) {
+		memcpy(p + amiModels[a->model].chipSize + amiModels[a->model].slowSize + a->fastSize, &a->kept, sizeof(a->kept));
+	}
 	return true;
 }
 
@@ -337,5 +349,22 @@ bool amiLoadState(struct Ami* a, const void* in, size_t size) {
 	memcpy(a->slow, p + amiModels[a->model].chipSize, amiModels[a->model].slowSize);
 	memcpy(a->fast, p + amiModels[a->model].chipSize + amiModels[a->model].slowSize, a->fastSize);
 	a->m.fastAt &= 0xFF0000;
+	if (a->hard) {
+		// (Run-ahead loads one every frame, with nothing written in between)
+		const uint8_t* const q = p + amiModels[a->model].chipSize + amiModels[a->model].slowSize + a->fastSize;
+		size_t const some = a->kept.count * sizeof(*a->kept.data);
+		if (memcmp(&a->kept, q, offsetof(struct AmiKept, data)) || memcmp(a->kept.data, q + offsetof(struct AmiKept, data), some)) {
+			memcpy(&a->kept, q, sizeof(a->kept));
+			a->kept.count = a->kept.count <= IDE_KEPT ? a->kept.count : 0;
+			for (uint32_t i = 0; i < a->kept.count; i++) {
+				uint32_t const at = a->kept.at[i];
+				a->kept.at[i] = at < a->hardSectors ? at : 0;
+				if (a->hardTouched) {
+					a->hardTouched[a->kept.at[i] >> 3] |= (uint8_t) (1 << (a->kept.at[i] & 7));
+				}
+			}
+			a->hardWrites++;
+		}
+	}
 	return true;
 }

@@ -100,6 +100,32 @@ static bool where(const struct Ami* a, uint32_t* sector) {
 	return *sector < a->hardSectors;
 }
 
+static uint32_t keptAt(const struct Ami* a, uint32_t sector) {
+	uint32_t n = 0;
+	while (n < a->kept.count && a->kept.at[n] != sector) {
+		n++;
+	}
+	return n;
+}
+
+const uint8_t* ideSector(const struct Ami* a, uint32_t sector) {
+	uint32_t const n = keptAt(a, sector);
+	return n < a->kept.count ? a->kept.data[n] : a->hard + (size_t) sector * IDE_SECTOR;
+}
+
+static void sectorWrite(struct Ami* a, uint32_t sector, const uint8_t* data) {
+	uint32_t const n = keptAt(a, sector);
+	uint8_t* const to = n < IDE_KEPT ? a->kept.data[n] : a->hard + (size_t) sector * IDE_SECTOR;
+	if (n == a->kept.count && n < IDE_KEPT) {
+		a->kept.at[a->kept.count++] = sector;
+	}
+	memcpy(to, data, IDE_SECTOR);
+	if (a->hardTouched) {
+		a->hardTouched[sector >> 3] |= (uint8_t) (1 << (sector & 7));
+	}
+	a->hardWrites++;
+}
+
 static void step(struct AmiIde* d) {
 	d->count--;
 	if (d->head & 0x40) {
@@ -139,7 +165,7 @@ static void readBlock(struct Ami* a) {
 			finish(d, NOT_FOUND);
 			return;
 		}
-		memcpy(d->block + i * IDE_SECTOR, a->hard + (size_t) sector * IDE_SECTOR, IDE_SECTOR);
+		memcpy(d->block + i * IDE_SECTOR, ideSector(a, sector), IDE_SECTOR);
 		step(d);
 	}
 	d->left = (uint16_t) (d->left - n);
@@ -164,10 +190,9 @@ static void writeBlock(struct Ami* a) {
 			finish(d, NOT_FOUND);
 			return;
 		}
-		memcpy(a->hard + (size_t) sector * IDE_SECTOR, d->block + i * IDE_SECTOR, IDE_SECTOR);
+		sectorWrite(a, sector, d->block + i * IDE_SECTOR);
 		step(d);
 	}
-	a->hardWritten = true;
 	d->left = (uint16_t) (d->left - n);
 	if (!d->left) {
 		finish(d, 0);

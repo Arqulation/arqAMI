@@ -58,9 +58,10 @@ struct Ami {
 	uint32_t romCrc;             // of the file, or of half of it when it's the same twice
 	struct ArqDisk* disks[AMI_DRIVES];
 	int drives;                  // how many are plugged in
-	uint8_t* hard;               // the hard disk's sectors, of 512 bytes, for the A600 and A1200: the caller's, NULL for none
+	uint8_t* hard;               // the hard disk's sectors (amiHard)
 	uint32_t hardSectors;
-	bool hardWritten;            // set when one is written
+	uint8_t* hardTouched;        // a bit for each that has been written, the caller's too, or NULL
+	uint32_t hardWrites;         // goes up with every one that's written
 	uint32_t fastSize;           // an expansion board's memory, 0 for none or 1, 2, 4 or 8 MB; set before power
 	bool unexpanded;             // without the slow memory, for the games it upsets; set before power
 	bool alone;                  // draws on the machine's own core, not on a second one
@@ -86,6 +87,7 @@ struct Ami {
 		uint8_t written[AMI_WRITTEN_MOST * 2];   // what's being written to a disk, put on its track in one piece
 	} m;
 	uint8_t chip[AMI_CHIP_MOST], slow[AMI_SLOW_MOST], fast[AMI_FAST_MOST];
+	struct AmiKept kept;
 	uint64_t quietTo, plainTo;                  // the colour clock until which the chips ask for no interrupt, and only fetch
 	                                            // bitplanes (0: not known)
 
@@ -101,6 +103,8 @@ bool amiSetRom(struct Ami* ami, const uint8_t* data, size_t size);
 uint32_t amiRomCrc(const uint8_t* data, size_t size);
 // Puts a disk in a drive (NULL takes it out). It stays the caller's, to close once it's out.
 void amiInsert(struct Ami* ami, int drive, struct ArqDisk* disk);
+// Gives the A600 or A1200 a hard disk, of 512 bytes a sector, before power; it stays the caller's. NULL takes it away
+void amiHard(struct Ami* ami, uint8_t* data, uint32_t sectors, uint8_t* touched);
 void amiPower(struct Ami* ami);
 void amiReset(struct Ami* ami);   // the same, but the battery clock goes on
 void amiRunFrame(struct Ami* ami);

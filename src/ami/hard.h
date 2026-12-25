@@ -23,4 +23,17 @@ bool hardMake(struct AmiHard* hard, size_t size, const char* name);
 bool hardAdd(struct AmiHard* hard, const char* path, const uint8_t* data, uint32_t size);
 void hardFinish(struct AmiHard* hard);   // when all's added: marks what's used
 
+// Such a disk, its sectors given by a function: with what a machine has written on it
+struct HardView {
+	const uint8_t* (*sector)(const void* with, uint32_t sector);
+	const void* with;
+	uint32_t volume, blocks, root;
+	const uint8_t* touched;        // a bit for each sector that's been written
+};
+// Every file on it, by its header's block. Nothing on a damaged disk makes it read past the disk or go on for good
+void hardFiles(const struct HardView* view, void (*file)(void* with, const char* path, uint32_t header, uint32_t size), void* with);
+bool hardRead(const struct HardView* view, uint32_t header, uint8_t* out, uint32_t size);
+bool hardTouched(const struct HardView* view, uint32_t header);   // whether any of its contents have been written
+enum { HARD_PATH = 512 };
+
 #endif
