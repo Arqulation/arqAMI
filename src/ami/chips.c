@@ -1456,81 +1456,83 @@ static uint64_t fetchWide(struct Ami* a, uint32_t at, unsigned bits) {
 	}
 }
 
-static bool planeSlot(struct Ami* a, uint16_t h) {
-	struct AmiChips* const c = &a->m.chips;
+// The state of the bitplanes' fetches goes on by a slot: the plane it's for, 0 for none, with PLANE_LAST in the line's
+// last unit, when the modulo is added
+enum { PLANE_LAST = 16 };
+struct PlaneState { uint8_t fetching, last, at; };
+static unsigned planeStep(const struct Ami* a, struct PlaneState* f, uint32_t h) {
+	const struct AmiChips* const c = &a->m.chips;
 	if (h == 0 || h == 0xE0) {
-		c->fetching = c->fetchLast = 0;
+		f->fetching = f->last = 0;
 	}
-	if (!c->fetching) {
+	if (!f->fetching) {
 		uint16_t const start = c->fetchStart < 0x18 ? 0x18 : c->fetchStart & 0xFC;
 		if (h != start || !c->windowOpen || !dma(c, DMA_PLANES)) {
-			return false;
+			return 0;
 		}
-		c->fetching = 1;
-		c->fetchAt = c->fetchLast = 0;
-	} else if (h == (c->fetchStop & 0xFC)) {
-		c->fetchLast |= FETCH_STOP;   // (one at the start's own clock is missed)
+		f->fetching = 1;
+		f->at = f->last = 0;
+	} else if (h == (c->fetchStop & 0xFCu)) {
+		f->last |= FETCH_STOP;   // (one at the start's own clock is missed)
 	}
 	if (h == 0xD8) {
-		c->fetchLast |= FETCH_STOP;
+		f->last |= FETCH_STOP;
+	}
+	if (!f->at && f->last & FETCH_STOP) {
+		f->last = FETCH_LAST;
 	}
 	// AGA's fetches: a word, two or four at once, and then as much longer until the next. What there is of a unit
 	// past its eight slots is free
-	bool const wide = aga(a);
-	unsigned const words = wide ? fetchWords(c->lisa.fmode) : 1;
-	unsigned const every = words * (c->con0 & 0x40 ? 2 : c->con0 & 0x8000 ? 4 : 8), unit = every > 8 ? every : 8;
-	if (!c->fetchAt && c->fetchLast & FETCH_STOP) {
-		c->fetchLast = FETCH_LAST;
-	}
+	bool const wide = aga(a), shres = c->con0 & 0x40, hires = c->con0 & 0x8000 && !shres;
+	unsigned const every = (wide ? fetchWords(c->lisa.fmode) : 1) * (shres ? 2 : hires ? 4 : 8), unit = every > 8 ? every : 8;
 	static const uint8_t low[8] = { 0, 4, 6, 2, 0, 3, 5, 1 }, high[8] = { 4, 2, 3, 1, 4, 2, 3, 1 },
-		super[8] = { 2, 1, 2, 1, 2, 1, 2, 1 };
-	bool const shres = c->con0 & 0x40, hires = c->con0 & 0x8000 && !shres;
-	if (wide) {
-		static const uint8_t eight[8] = { 8, 4, 6, 2, 7, 3, 5, 1 };
-		unsigned const at = c->fetchAt, slots = every < 8 ? every : 8, count = planeCount(c->con0);
-		unsigned const plane = at >= 8 ? 0 : slots == 8 ? eight[at] : (slots == 4 ? high : super)[at];
-		bool const last = c->fetchLast & FETCH_LAST && at >= unit - every;
-		c->fetchAt = (uint8_t) ((at + 1) % unit);
-		if (!c->fetchAt && c->fetchLast & FETCH_LAST) {
-			c->fetching = 0;
-		}
-		if (!plane || plane > count || count > slots || !dma(c, DMA_PLANES)) {
-			return false;
-		}
-		uint32_t* const p = &c->planePointer[plane - 1];
-		c->lisa.planes[plane - 1] = fetchWide(a, *p, c->lisa.fmode);
-		*p += 2 * words;
-		if (last) {
-			// (FMODE's bit 14: the modulo is by the line, for lines doubled, not by the plane)
-			bool const second = c->lisa.fmode & 0x4000 ? (c->v ^ c->windowStart >> 8) & 1 : !(plane & 1);
-			*p += (uint32_t) (int32_t) c->planeModulo[second];
-		}
-		if (plane == 1) {
-			planesFetched(a);
-		}
-		return true;
+		super[8] = { 2, 1, 2, 1, 2, 1, 2, 1 }, eight[8] = { 8, 4, 6, 2, 7, 3, 5, 1 };
+	unsigned const at = f->at, slots = every < 8 ? every : 8;
+	bool const last = f->last & FETCH_LAST && at >= unit - every;
+	f->at = (uint8_t) ((at + 1) % unit);
+	if (!f->at && f->last & FETCH_LAST) {
+		f->fetching = 0;
 	}
-	unsigned const at = c->fetchAt, plane = (shres ? super : hires ? high : low)[at], count = c->con0 >> 12 & 7;
-	bool const last = c->fetchLast & FETCH_LAST && at >= (shres ? 6u : hires ? 4u : 0u);
-	c->fetchAt = (uint8_t) ((at + 1) % unit);
-	if (!c->fetchAt && c->fetchLast & FETCH_LAST) {
-		c->fetching = 0;
+	// (An ECS's seven planes fetch four. More than there are slots for fetch none: vAmigaTS's modes0 and shres00)
+	unsigned const count = wide ? planeCount(c->con0) : c->con0 >> 12 & 7, most = !wide && count == 7 ? 4 : count;
+	unsigned const plane = at >= 8 ? 0 : (slots == 8 ? wide ? eight : low : slots == 4 ? high : super)[at];
+	if (!plane || plane > most || count > (slots == 8 && !wide ? 7 : slots) || !dma(c, DMA_PLANES)) {
+		return 0;
 	}
-	// (Seven planes fetch four. High resolution with more than it has slots for fetches none: vAmigaTS's modes0 and
-	// shres00)
-	if (!plane || plane > (count == 7 ? 4 : count) || count > (shres ? 2u : hires ? 4u : 7u) || !dma(c, DMA_PLANES)) {
-		return false;
-	}
+	return plane | (last ? PLANE_LAST : 0);
+}
+
+static void planeFetch(struct Ami* a, unsigned slot) {
+	struct AmiChips* const c = &a->m.chips;
+	unsigned const plane = slot & 15;
 	uint32_t* const p = &c->planePointer[plane - 1];
-	c->planes[plane - 1] = fetch(a, *p);
-	*p += 2;
-	if (last) {
-		*p += (uint32_t) (int32_t) c->planeModulo[!(plane & 1)];
+	bool second = !(plane & 1);
+	if (aga(a)) {
+		c->lisa.planes[plane - 1] = fetchWide(a, *p, c->lisa.fmode);
+		*p += 2 * fetchWords(c->lisa.fmode);
+		// (FMODE's bit 14: the modulo is by the line, for lines doubled, not by the plane)
+		second = c->lisa.fmode & 0x4000 ? (c->v ^ c->windowStart >> 8) & 1 : second;
+	} else {
+		c->planes[plane - 1] = fetch(a, *p);
+		*p += 2;
+	}
+	if (slot & PLANE_LAST) {
+		*p += (uint32_t) (int32_t) c->planeModulo[second];
 	}
 	if (plane == 1) {
 		planesFetched(a);
 	}
-	return true;
+}
+
+static bool planeSlot(struct Ami* a, uint16_t h) {
+	struct AmiChips* const c = &a->m.chips;
+	struct PlaneState f = { c->fetching, c->fetchLast, c->fetchAt };
+	unsigned const slot = planeStep(a, &f, h);
+	c->fetching = f.fetching, c->fetchLast = f.last, c->fetchAt = f.at;
+	if (slot) {
+		planeFetch(a, slot);
+	}
+	return slot;
 }
 
 // The line as the DMA sees it, LINE_AHEAD
@@ -1988,22 +1990,12 @@ static void windowLines(struct AmiChips* c) {
 	}
 }
 
-// True when the CPU, wanting the bus, got it
-static bool clockRun(struct Ami* a, bool cpu) {
+// The slots with an owner: whether it took this one
+static inline bool dmaSlot(struct Ami* a, uint16_t h) {
 	struct AmiChips* const c = &a->m.chips;
-	if (c->clock >= c->ciaCheck) {
-		ciasRun(a);
-	}
-	c->drawTo = c->h + 1;
+	bool const low = h & 1 && h < 0x35;
 	bool taken = false;
-	uint16_t const h = c->h;
-	if (h == AMI_LINE_CLOCKS - LINE_AHEAD) {
-		windowLines(c);
-		for (int i = 0; i < 8; i++) {
-			spriteLines(c, &c->sprite[i]);
-		}
-	}
-	if (h & 1 && h < 0x35) {
+	if (low) {
 		if (h <= 0x0B) {
 			taken = h <= 5 || diskSlot(a);   // refresh, whose first is at the end of the line before
 		} else if (h >= 0x0D && h <= 0x13) {
@@ -2020,9 +2012,24 @@ static bool clockRun(struct Ami* a, bool cpu) {
 		}
 	}
 	taken |= planeSlot(a, h);
-	if (!taken && h & 1 && h >= 0x15 && h < 0x35) {
-		taken = spriteSlot(a, h);
+	return !taken && low && h >= 0x15 ? spriteSlot(a, h) : taken;
+}
+
+// True when the CPU, wanting the bus, got it
+static bool clockRun(struct Ami* a, bool cpu) {
+	struct AmiChips* const c = &a->m.chips;
+	if (c->clock >= c->ciaCheck) {
+		ciasRun(a);
 	}
+	c->drawTo = c->h + 1;
+	uint16_t const h = c->h;
+	if (h == AMI_LINE_CLOCKS - LINE_AHEAD) {
+		windowLines(c);
+		for (int i = 0; i < 8; i++) {
+			spriteLines(c, &c->sprite[i]);
+		}
+	}
+	bool taken = dmaSlot(a, h);
 	if (h == 0xE1 || (!(h & 1) && h != 0xE2)) {
 		taken |= copperSlot(a, taken);
 	}
@@ -2048,64 +2055,193 @@ static bool clockRun(struct Ami* a, bool cpu) {
 	return granted;
 }
 
-// How many colour clocks from this one clockRun would do nothing in but count them, on the part of a line that has them
-static uint32_t clocksIdle(const struct Ami* a) {
-	const struct AmiChips* const c = &a->m.chips;
-	uint32_t const h = c->h;
-	if (h < 0x35 || h >= 0xD8 || c->blit.busy || c->blit.told || (c->copState != COP_OFF && c->copState != COP_WAIT)) {
+// How many colour clocks from this one the copper does nothing in, at most those that are left of the line
+static uint32_t copperIdle(const struct AmiChips* c) {
+	uint32_t const line = AMI_LINE_CLOCKS - c->h;
+	if (c->copState == COP_OFF) {
+		return line;
+	}
+	if (c->copState != COP_WAIT) {
 		return 0;
 	}
-	uint32_t stop = h < TOD_WHOLE ? TOD_WHOLE - 1 : h < TOD_LINE ? TOD_LINE - 1 : h < TOD_HALF ? TOD_HALF - 1 : 0xD8;
-	uint32_t const ends = c->fetchStop & 0xFC, starts = c->fetchStart & 0xFC;
-	if (!c->fetching) {
-		stop = starts >= h && starts < stop ? starts : stop;
-	} else {
-		// (The slots AGA's longer fetches leave)
-		unsigned const unit = aga(a) ? fetchWords(c->lisa.fmode) * (c->con0 & 0x40 ? 2 : c->con0 & 0x8000 ? 4 : 8) : 8;
-		if (c->fetchAt < 8 || c->fetchAt + 1u >= unit) {
-			return 0;
-		}
-		stop = ends >= h && ends < stop ? ends : stop;
-		stop = h + unit - 1 - c->fetchAt < stop ? h + unit - 1 - c->fetchAt : stop;
+	if (!dma(c, DMA_COPPER) || (c->blit.busy && !(c->copWord[1] & 0x8000))) {
+		return line;
 	}
-	if (c->copState == COP_WAIT && dma(c, DMA_COPPER)) {
-		uint16_t const mask = c->copWord[1] | 0x8000, now = beam(c, h) & mask, wait = c->copWord[0] & mask;
-		if (now >> 8 > wait >> 8) {
-			return 0;
-		}
-		if (now >> 8 == wait >> 8) {
-			if ((mask & 0xFE) != 0xFE || (now & 0xFE) >= (wait & 0xFE)) {
-				return 0;
-			}
-			uint32_t const until = h + (wait & 0xFE) - (now & 0xFE);
-			stop = until < stop ? until : stop;
-		}
+	uint16_t const mask = c->copWord[1] | 0x8000, now = beam(c, c->h) & mask, wait = c->copWord[0] & mask;
+	if (now >> 8 != wait >> 8) {
+		return now >> 8 < wait >> 8 ? line : 0;
 	}
+	if ((mask & 0xFE) != 0xFE || (now & 0xFE) >= (wait & 0xFE)) {
+		return 0;
+	}
+	uint32_t const until = (wait & 0xFEu) - (now & 0xFEu);
+	return until < line ? until : line;
+}
+
+// How many from this one only the slots with an owner and the blitter do anything in
+static uint32_t clocksPlain(const struct Ami* a) {
+	const struct AmiChips* const c = &a->m.chips;
+	uint32_t const h = c->h;
+	if (h >= 0xD8) {
+		return 0;
+	}
+	uint32_t const stop = h < TOD_WHOLE ? TOD_WHOLE - 1 : h < TOD_LINE ? TOD_LINE - 1 : h < TOD_HALF ? TOD_HALF - 1 : 0xD8;
+	uint32_t const copper = copperIdle(c), most = copper < stop - h ? copper : stop - h;
 	uint64_t next = c->ciaCheck < c->soundCheck ? c->ciaCheck : c->soundCheck;
 	next = c->turnCheck < next ? c->turnCheck : next;
-	return next <= c->clock || stop <= h ? 0 : next - c->clock < stop - h ? (uint32_t) (next - c->clock) : stop - h;
+	return next <= c->clock ? 0 : next - c->clock < most ? (uint32_t) (next - c->clock) : most;
+}
+
+// The bitplanes' slots from one of a line on, worked out once and good for the next lines too, as long as the registers
+// and the state they start from are the same. It's worked out again after a state is loaded, so it isn't in one
+enum { PLAN_FROM = 0x35, PLAN_TO = 0xD8 };
+static struct {
+	const struct Ami* ami;
+	uint16_t start, stop, con0, fmode;
+	uint8_t open, on, from, model;
+	uint8_t slot[PLAN_TO + 1], next[PLAN_TO + 1];   // next: the first from here on with a plane
+	struct PlaneState state[PLAN_TO + 1];           // before each
+} plan;
+
+static bool planSame(const struct Ami* a) {
+	const struct AmiChips* const c = &a->m.chips;
+	const struct PlaneState* const f = &plan.state[c->h];
+	return plan.ami == a && plan.model == a->model && c->h >= plan.from && plan.start == c->fetchStart && plan.stop == c->fetchStop && plan.con0 == c->con0 && plan.fmode == c->lisa.fmode &&
+		plan.open == c->windowOpen && plan.on == dma(c, DMA_PLANES) && f->fetching == c->fetching && f->last == c->fetchLast && f->at == c->fetchAt;
+}
+
+static void planMake(const struct Ami* a) {
+	const struct AmiChips* const c = &a->m.chips;
+	plan.ami = a, plan.model = (uint8_t) a->model;
+	plan.start = c->fetchStart, plan.stop = c->fetchStop, plan.con0 = c->con0, plan.fmode = c->lisa.fmode;
+	plan.open = c->windowOpen, plan.on = dma(c, DMA_PLANES), plan.from = (uint8_t) c->h;
+	struct PlaneState f = { c->fetching, c->fetchLast, c->fetchAt };
+	for (uint32_t h = c->h; h < PLAN_TO; h++) {
+		plan.state[h] = f;
+		plan.slot[h] = (uint8_t) planeStep(a, &f, h);
+	}
+	plan.state[PLAN_TO] = f;
+	plan.slot[PLAN_TO] = 0;
+	plan.next[PLAN_TO] = PLAN_TO;
+	for (uint32_t h = PLAN_TO; h-- > c->h; ) {
+		plan.next[h] = plan.slot[h] ? (uint8_t) h : plan.next[h + 1];
+	}
+}
+
+// Whether the clocks from this one on only have the bitplanes' slots, for plainTo's sake
+static bool clocksPlanned(struct Ami* a) {
+	const struct AmiChips* const c = &a->m.chips;
+	if (c->clock < a->plainTo) {
+		return true;
+	}
+	if (c->h < PLAN_FROM || c->h >= PLAN_TO || c->blit.busy || c->blit.told) {
+		return false;
+	}
+	uint32_t const n = clocksPlain(a);
+	if (!n) {
+		return false;
+	}
+	if (!planSame(a)) {
+		planMake(a);
+	}
+	a->plainTo = c->clock + n;
+	return true;
+}
+
+// To a place in the line, by the plan
+static void planRun(struct Ami* a, uint32_t end) {
+	struct AmiChips* const c = &a->m.chips;
+	uint64_t const line = c->clock - c->h;
+	for (uint32_t h = plan.next[c->h]; h < end; h = plan.next[h + 1]) {
+		c->h = (uint16_t) h;
+		c->clock = line + h;
+		c->drawTo = (uint16_t) (h + 1);
+		planeFetch(a, plan.slot[h]);
+	}
+	c->h = c->drawTo = (uint16_t) end;
+	c->clock = line + end;
+	c->fetching = plan.state[end].fetching, c->fetchLast = plan.state[end].last, c->fetchAt = plan.state[end].at;
+}
+
+// And the others, with the blitter and the slots of the other owners
+static void clocksRun(struct Ami* a, uint32_t n) {
+	struct AmiChips* const c = &a->m.chips;
+	struct AmiBlitter* const b = &c->blit;
+	b->starved = 0;
+	while (n--) {
+		uint16_t const h = c->h;
+		c->drawTo = h + 1;
+		bool const taken = dmaSlot(a, h), busy = b->busy;
+		if (busy || b->told) {
+			blitSlot(a, taken);
+		}
+		c->h++;
+		c->clock++;
+		// (The copper may have been waiting for it)
+		if (busy && !b->busy) {
+			return;
+		}
+	}
 }
 
 void chipsRun(struct Ami* a, uint64_t clock) {
 	struct AmiChips* const c = &a->m.chips;
 	while (c->clock < clock) {
-		uint32_t n = clock - c->clock > 2 ? clocksIdle(a) : 0;
-		if (n) {
-			n = clock - c->clock < n ? (uint32_t) (clock - c->clock) : n;
-			c->clock += n;
-			c->h = (uint16_t) (c->h + n);
-			c->drawTo = c->h;
-			c->fetchAt = (uint8_t) (c->fetchAt + (c->fetching ? n : 0));
+		uint64_t const left = clock - c->clock;
+		if (clocksPlanned(a)) {
+			uint64_t const n = a->plainTo - c->clock;
+			planRun(a, c->h + (uint32_t) (left < n ? left : n));
 			c->blit.starved = 0;
+			continue;
+		}
+		uint32_t const n = left > 2 ? clocksPlain(a) : 0;
+		if (n) {
+			uint32_t const plans = c->h < PLAN_FROM && !c->blit.busy && !c->blit.told ? (uint32_t) PLAN_FROM - c->h : n, most = plans < n ? plans : n;
+			clocksRun(a, left < most ? (uint32_t) left : most);
 		} else {
 			clockRun(a, false);
 		}
 	}
 }
 
+// The first colour clock that may ask for an interrupt, as long as the CPU only uses memory until then
+uint64_t chipsQuiet(const struct Ami* a) {
+	const struct AmiChips* const c = &a->m.chips;
+	const struct AmiBlitter* const b = &c->blit;
+	if (b->told || (c->diskOn && (c->diskLength & 0x3FFF) <= 3) || c->sound[0].request || c->sound[1].request || c->sound[2].request || c->sound[3].request) {
+		return c->clock;
+	}
+	// (The clocks at the lines' start, the CIAs' counts of them and the copper; the blitter has two or more a word)
+	uint32_t const h = c->h, count = c->v < 8 && h < TOD_WHOLE ? TOD_WHOLE : h < TOD_LINE ? TOD_LINE : c->v < 8 && h < TOD_HALF ? TOD_HALF : AMI_LINE_CLOCKS;
+	uint32_t n = copperIdle(c);
+	n = count - 1 - h < n ? count - 1 - h : n;
+	if (b->busy) {
+		uint32_t const rows = b->height > b->y ? (uint32_t) (b->height - b->y) : 0, words = b->con1 & 1 ? rows : rows * b->width - b->x;
+		n = b->ending || words < 2 || !rows ? 0 : words - 1 < n ? words - 1 : n;
+	}
+	uint64_t next = c->ciaCheck < c->soundCheck ? c->ciaCheck : c->soundCheck;
+	next = c->turnCheck < next ? c->turnCheck : next;
+	return next < c->clock ? c->clock : next < c->clock + n ? next : c->clock + n;
+}
+
 void chipsGrant(struct Ami* a, uint64_t clock) {
+	struct AmiChips* const c = &a->m.chips;
 	chipsRun(a, clock);
-	while (!clockRun(a, true)) {
+	for (;;) {
+		if (clocksPlanned(a)) {
+			// The first slot the bitplanes leave
+			uint32_t const end = c->h + (uint32_t) (a->plainTo - c->clock);
+			uint32_t h = c->h;
+			while (h < end && plan.slot[h]) {
+				h++;
+			}
+			planRun(a, h < end ? h + 1 : h);
+			if (h < end) {
+				return;
+			}
+		} else if (clockRun(a, true)) {
+			return;
+		}
 	}
 }
 
@@ -2154,6 +2290,7 @@ void chipsInput(struct Ami* a) {
 }
 
 uint16_t chipsRead(struct Ami* a, uint32_t reg) {
+	a->plainTo = 0;
 	struct AmiChips* const c = &a->m.chips;
 	if (reg >= 0x180 && reg < 0x1C0 && aga(a) && c->lisa.reads & 0x100) {
 		uint32_t const color = c->lisa.color[(c->lisa.bank >> 13) * 32u + ((reg - 0x180) >> 1)] >> (c->lisa.bank & 0x200 ? 0 : 4);
@@ -2370,7 +2507,10 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 }
 
 // (the 68000's, whose slot has gone by)
-void chipsWrite(struct Ami* a, uint32_t reg, uint16_t data) { writeRegister(a, reg, data, a->m.chips.clock - 1); }
+void chipsWrite(struct Ami* a, uint32_t reg, uint16_t data) {
+	a->plainTo = 0;
+	writeRegister(a, reg, data, a->m.chips.clock - 1);
+}
 
 // --- The CIAs' registers and pins
 
@@ -2388,6 +2528,7 @@ static void serialPins(struct Ami* a) {
 }
 
 uint8_t ciasRead(struct Ami* a, int which, unsigned reg) {
+	a->plainTo = 0;
 	ciasRun(a);
 	struct Cia* const c = &a->m.cia[which];
 	if (!which) {
@@ -2402,6 +2543,7 @@ uint8_t ciasRead(struct Ami* a, int which, unsigned reg) {
 }
 
 void ciasWrite(struct Ami* a, int which, unsigned reg, uint8_t data) {
+	a->plainTo = 0;
 	ciasRun(a);
 	struct Cia* const c = &a->m.cia[which];
 	uint8_t const was = ciaPortB(c);

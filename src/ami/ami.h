@@ -77,6 +77,8 @@ struct Ami {
 		uint8_t written[AMI_WRITTEN_MOST * 2];   // what's being written to a disk, put on its track in one piece
 	} m;
 	uint8_t chip[AMI_CHIP_MOST], slow[AMI_SLOW_MOST];
+	uint64_t quietTo, plainTo;                  // the colour clock until which the chips ask for no interrupt, and only fetch
+	                                            // bitplanes (0: not known)
 
 	uint32_t picture[AMI_WIDTH * AMI_HEIGHT];   // XRGB8888
 	uint32_t palette[64];                       // the colour registers as the picture has them, and those at half brightness

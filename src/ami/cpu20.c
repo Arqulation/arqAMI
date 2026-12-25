@@ -131,12 +131,25 @@ static void cacheControl(unsigned bits) {
 	}
 }
 
+// (The chips needn't come along until they may ask for an interrupt, or the bus does)
 static unsigned interruptLevel(void) {
-	chipsRun(machine, machine->m.clock / 2);
-	while (machine->m.irqWaiting && machine->m.clock / 2 >= machine->m.irqAt[0]) {
+	uint64_t const now = machine->m.clock / 2;
+	if (now >= machine->quietTo) {
+		chipsRun(machine, now);
+		machine->quietTo = chipsQuiet(machine);
+	}
+	while (machine->m.irqWaiting && now >= machine->m.irqAt[0]) {
 		irqArrives(machine);
 	}
 	return machine->m.irq;
+}
+
+// Stopped, it goes on to the next look that may find one, 4 clocks at a time
+static void stopped(void) {
+	uint64_t next = machine->quietTo * 2;
+	next = machine->m.irqWaiting && machine->m.irqAt[0] * 2 < next ? machine->m.irqAt[0] * 2 : next;
+	next = machine->m.frameEnd < next ? machine->m.frameEnd : next;
+	machine->m.clock += next > machine->m.clock ? (next - machine->m.clock + 1) / 2 * 2 : 2;
 }
 
 #define m68020 cpu20.r
@@ -145,6 +158,7 @@ static unsigned interruptLevel(void) {
 #define M68020_WRITE(size, address, data) busWrite((unsigned) (size), (address), (data))
 #define M68020_FETCH(address) program(address)
 #define M68020_LEVEL() interruptLevel()
+#define M68020_STOPPED() stopped()
 #define M68020_ACKNOWLEDGE(level) (M68020_AUTOVECTOR + (level))
 #define M68020_CACHE(bits) cacheControl(bits)
 #include "m68020.inc"

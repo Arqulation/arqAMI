@@ -16,12 +16,14 @@
 //   REGS=1      the chips' and the processor's main registers, at the end
 //   DUMP=file   the chip memory and then the slow, at the end
 //   NOHASH=1    only the last picture is looked at, to time the machine
+//   TIMES=1     how long the frames took: a line for every 250 of them, their average and their slowest
 //   STATES=1    saves and loads a state every 10 frames, through a machine filled with other bytes
 #include "ami/ami.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <zlib.h>
 
 static uint8_t* readFile(const char* path, size_t* size) {
@@ -131,6 +133,9 @@ int main(int argc, char** argv) {
 	uint8_t* const state = malloc(amiStateSize(&ami));
 	uLong pictures = crc32(0, NULL, 0), sound = pictures, last = 0;
 	int const frames = atoi(argv[3]);
+	bool const times = getenv("TIMES") != NULL;
+	double total = 0, slowest = 0;
+	int worst = 0, over = 0;
 	for (int frame = 0; frame < frames; frame++) {
 		giveInput(getenv("INPUT"), frame);
 		if (states && frame % 10 == 9) {
@@ -143,7 +148,19 @@ int main(int argc, char** argv) {
 				return 1;
 			}
 		}
+		struct timespec from, to;
+		clock_gettime(CLOCK_MONOTONIC, &from);
 		amiRunFrame(&ami);
+		clock_gettime(CLOCK_MONOTONIC, &to);
+		double const took = (double) (to.tv_sec - from.tv_sec) * 1e3 + (double) (to.tv_nsec - from.tv_nsec) / 1e6;
+		total += took;
+		worst = took > slowest ? frame : worst;
+		slowest = took > slowest ? took : slowest;
+		over += took > 1000.0 / 50;
+		if (times && frame % 250 == 249) {
+			printf("to %d: average %.1f ms, slowest %.1f (frame %d), %d over 20 ms\n", frame + 1, total / 250, slowest, worst, over);
+			total = slowest = 0, over = 0;
+		}
 		if (unhashed && frame + 1 < frames) {
 			continue;
 		}

@@ -118,6 +118,7 @@ void amiWaitChips(struct Ami* a) { waitChips(a); }
 bool amiOverlaid(const struct Ami* a) { return overlay(a); }
 
 uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
+	a->quietTo = a->plainTo = 0;
 	// (The ROM is at $E00000 too: vAmigaTS's kickmirror1)
 	if (address >= 0xF80000 || (address >= 0xE00000 && address < 0xE80000) || (address < 0x200000 && overlay(a))) {
 		const uint8_t* const p = a->rom + (address & (AMI_ROM_SIZE - 1));
@@ -157,6 +158,7 @@ uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
 }
 
 void amiWrite(struct Ami* a, uint32_t address, uint16_t data, bool upper, bool lower) {
+	a->quietTo = a->plainTo = 0;
 	uint8_t* const p = ramAt(a, address);
 	if (p) {
 		// (Under the ROM too: only reads see it)
@@ -211,8 +213,10 @@ void amiRunFrame(struct Ami* a) {
 	const struct AmiChips* const c = &a->m.chips;
 	uint32_t const lines = c->fieldLines + 256u;
 	a->soundFrames = 0;
+	a->quietTo = a->plainTo = 0;
 	chipsRun(a, a->m.clock / 2);
 	chipsInput(a);
+	a->plainTo = 0;
 	uint32_t const left = ((c->v < lines ? lines - c->v : 1) * AMI_LINE_CLOCKS - c->h) * 2;
 	a->m.frameEnd = c->clock * 2 + left;
 	amiCpuRun();
