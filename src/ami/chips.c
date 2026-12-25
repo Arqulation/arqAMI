@@ -1099,9 +1099,8 @@ static uint32_t lineAhead(const struct AmiChips* c) {
 	return v >= c->fieldLines + 256u ? 0 : v;
 }
 
-static uint32_t spriteStop(const struct AmiSprite* s) {
-	return (uint32_t) (s->ctl >> 8 | (s->ctl & 2) << 7);
-}
+static uint32_t controlStop(uint16_t ctl) { return (uint32_t) (ctl >> 8 | (ctl & 2) << 7); }
+static uint32_t spriteStop(const struct AmiSprite* s) { return controlStop(s->ctl); }
 
 // A sprite's lines, like the display window's, are compared as a line starts and when they're written
 static void spriteLines(struct AmiChips* c, struct AmiSprite* s) {
@@ -1132,13 +1131,19 @@ static bool spriteSlot(struct Ami* a, uint16_t h) {
 		s->on = 0;
 	}
 	// Its position is fetched on the first line and on the one it stops at, as long as that's so when its slot comes
-	bool const position = c->v == first || (c->v > first && c->v == spriteStop(s));
+	// (By vAmigaTS's interfere1 to 3b: what a program writes to its control word isn't seen a clock later, and three
+	// clocks later it is, but the word that's fetched then doesn't get to its register)
+	uint64_t const since = c->clock - s->written;
+	uint32_t const stop = since < 3 ? controlStop(s->before) : spriteStop(s);
+	bool const position = c->v == first || (c->v > first && c->v == stop);
 	if ((!position && !s->on) || !dma(c, DMA_SPRITE)) {
 		return false;
 	}
 	uint16_t const data = fetch(a, s->pointer);
 	s->pointer += 2;
-	spriteWrite(a, s, position ? second : second ? 3 : 2, data);
+	if (!position || since != 3) {
+		spriteWrite(a, s, position ? second : second ? 3 : 2, data);
+	}
 	return true;
 }
 
@@ -1708,7 +1713,11 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 		return;
 	}
 	if (reg >= 0x140) {
-		spriteWrite(a, &c->sprite[(reg - 0x140) >> 3], reg >> 1 & 3, data);
+		struct AmiSprite* const s = &c->sprite[(reg - 0x140) >> 3];
+		if ((reg >> 1 & 3) == 1) {
+			s->before = s->ctl, s->written = c->clock;
+		}
+		spriteWrite(a, s, reg >> 1 & 3, data);
 		return;
 	}
 	if (reg >= 0x120) {

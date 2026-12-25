@@ -458,6 +458,40 @@ static void collisions(void) {
 	}
 }
 
+// A sprite's control word written about when it's fetched on the line it stops at: vAmigaTS's interfere1 to 3b, where
+// the copper's write comes a clock before sprite 3's word, and three before sprite 4's first or second
+static void spriteControl(void) {
+	static const struct {
+		int sprite;
+		uint16_t at, data, pos, ctl, words;
+		const char* what;
+	} cases[] = {
+		{ 3, 0x4721, 0x0000, 0x6880, 0x7F00, 2, "a control word written a clock before" },
+		{ 4, 0x4721, 0x4700, 0x3080, 0x7F00, 2, "the same one written three before the first" },
+		{ 4, 0x4721, 0x0000, 0x3080, 0x0000, 0, "another then" },
+		{ 4, 0x4723, 0x4700, 0x6880, 0x4700, 2, "the same one three before the second" },
+		{ 4, 0x4723, 0x0000, 0x6880, 0x0000, 1, "another then" },
+		{ 5, 0x4723, 0x4700, 0x6880, 0x7F00, 2, "and seven before" },
+	};
+	for (unsigned i = 0; i < sizeof(cases) / sizeof(*cases); i++) {
+		uint16_t const list[] = { cases[i].at, 0xFFFE, (uint16_t) (0x142 + 8 * cases[i].sprite), cases[i].data,
+			0x5001, 0xFFFE, 0x0096, 0x0020 };
+		copperList(list, 8);
+		uint32_t const from = 0x20000, next = from + 4 + (0x47 - 0x30) * 4;
+		amiWrite(&ami, from, 0x3080, 1, 1);
+		amiWrite(&ami, from + 2, 0x4700, 1, 1);
+		amiWrite(&ami, next, 0x6880, 1, 1);
+		amiWrite(&ami, next + 2, 0x7F00, 1, 1);
+		amiWrite(&ami, 0xDFF120 + 4 * (uint32_t) cases[i].sprite, 2, 1, 1);
+		amiWrite(&ami, 0xDFF122 + 4 * (uint32_t) cases[i].sprite, 0, 1, 1);
+		amiWrite(&ami, 0xDFF096, 0x82A0, 1, 1);
+		frames(1);
+		const struct AmiSprite* const s = &ami.m.chips.sprite[cases[i].sprite];
+		check(cases[i].what, (long long) s->pos << 16 | s->ctl, (long long) cases[i].pos << 16 | cases[i].ctl);
+		check("and the words fetched", s->pointer, next + 2u * cases[i].words);
+	}
+}
+
 // The serial port: a word waits in its buffer while the one before is sent, a bit at a time until its last one
 static void serial(void) {
 	amiPower(&ami);
@@ -658,6 +692,7 @@ int main(void) {
 	deniseWrites();
 	collisions();
 	looks();
+	spriteControl();
 	serial();
 	ecs();
 	eventCounts();

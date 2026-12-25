@@ -23,6 +23,8 @@ struct AmiSound {
 };
 
 struct AmiSprite {
+	uint64_t written;                // the clock when a program last wrote its control word
+	uint16_t before;                 // what was there
 	uint32_t pointer;
 	uint16_t pos, ctl, dataA, dataB;
 	uint16_t shiftA, shiftB, dot;    // dot: where Denise has it start
