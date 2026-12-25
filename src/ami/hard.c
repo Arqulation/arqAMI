@@ -165,16 +165,14 @@ bool hardAdd(struct AmiHard* h, const char* path, const uint8_t* data, uint32_t 
 		if (!length) {
 			return !data;
 		}
-		if (length > NAME) {
-			return false;
-		}
+		unsigned const name = length < NAME ? (unsigned) length : NAME;   // (the file system cuts longer ones, looking for them too)
 		bool const last = !path[length];
-		uint32_t n = find(h, folder, path, (unsigned) length);
+		uint32_t n = find(h, folder, path, name);
 		if (last && data) {
 			if (n) {
 				return false;
 			}
-			n = enter(h, folder, path, (unsigned) length, FILE_);
+			n = enter(h, folder, path, name, FILE_);
 			if (!n) {
 				return false;
 			}
@@ -210,7 +208,7 @@ bool hardAdd(struct AmiHard* h, const char* path, const uint8_t* data, uint32_t 
 			}
 			return true;
 		}
-		n = n ? n : enter(h, folder, path, (unsigned) length, FOLDER);
+		n = n ? n : enter(h, folder, path, name, FOLDER);
 		if (!n || (int32_t) get(block(h, n), KIND) != FOLDER) {
 			return false;
 		}

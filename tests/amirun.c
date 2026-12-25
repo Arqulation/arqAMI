@@ -96,7 +96,6 @@ static uint8_t* systemFile(void* with, const char* name, size_t* size) {
 	snprintf(path, sizeof(path), "%s/%s", (const char*) with, name);
 	return readFile(path, size);
 }
-static const uint8_t* hardSector(const void* with, uint32_t sector) { return ideSector(with, sector); }
 
 int main(int argc, char** argv) {
 	if (argc < 4) {
@@ -153,14 +152,15 @@ int main(int argc, char** argv) {
 		}
 		free(archive);
 		free(saves);
-		printf("slave %s%s, %u sectors\n", whd.slave, whd.options, whd.disk.sectors);
-		amiHard(&ami, whd.disk.data, whd.disk.sectors, whd.touched);
+		ami.ntsc = whd.region ? whd.region == WHD_NTSC : ami.ntsc;
+		printf("slave %s%s, %u sectors, disk %016llx, %u stored\n", whd.slave, whd.options, whd.disk.sectors, (unsigned long long) whd.id, whd.stored);
+		whdStart(&whd, &ami);
 	}
 	// HARD=file: a hard disk's sectors
 	if (getenv("HARD")) {
 		size_t length = 0;
 		uint8_t* const sectors = readFile(getenv("HARD"), &length);
-		amiHard(&ami, sectors, (uint32_t) (length / 512), NULL);
+		amiHard(&ami, sectors, (uint32_t) (length / 512), NULL, 0);
 	}
 	bool const eachFrame = getenv("FRAMES") != NULL, states = getenv("STATES") != NULL, unhashed = getenv("NOHASH") != NULL;
 	amiPower(&ami);
@@ -231,7 +231,7 @@ int main(int argc, char** argv) {
 	}
 	if (getenv("SAVES") && ami.hard) {
 		size_t length = 0;
-		uint8_t* const saves = whdSaves(&whd, hardSector, &ami, &length);
+		uint8_t* const saves = whdSaves(&whd, &ami, &length);
 		FILE* const f = saves ? fopen(getenv("SAVES"), "wb") : NULL;
 		if (f) {
 			fwrite(saves, 1, length, f);

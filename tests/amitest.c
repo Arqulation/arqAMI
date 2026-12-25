@@ -7,6 +7,7 @@
 #define M68K_FAULTS
 #include "m68k.h"
 #include "ami/ami.h"
+#include "ami/whdload.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -755,6 +756,280 @@ static void motorLine(void) {
 	}
 }
 
+// --- Hard disks
+
+static uint8_t ideGet(int reg) { return (uint8_t) (amiRead(&ami, 0xDA0000 + 4 * reg, 1, 0) >> 8); }
+static void idePut(int reg, uint8_t v) { amiWrite(&ami, 0xDA0000 + 4 * reg, (uint16_t) (v << 8), 1, 0); }
+static void ideWait(void) {
+	for (int i = 0; i < 1000 && ideGet(7) & 0x80; i++) {
+		ami.m.clock += 454;
+	}
+}
+static void ideSet(uint32_t sector, int count) {
+	idePut(2, (uint8_t) count);
+	idePut(3, (uint8_t) sector);
+	idePut(4, (uint8_t) (sector >> 8));
+	idePut(5, (uint8_t) (sector >> 16));
+	idePut(6, 0x40);
+}
+static void ideSectorPut(uint32_t sector, const uint8_t* data) {
+	ideSet(sector, 1);
+	idePut(7, 0x30);
+	for (int i = 0; i < 512; i += 2) {
+		amiWrite(&ami, 0xDA0000, (uint16_t) (data[i] << 8 | data[i + 1]), 1, 1);
+	}
+	ideWait();
+}
+
+static uint8_t lhaData[1 << 18];
+static size_t lhaSize;
+static void lhaAdd(const char* folder, const char* name, const uint8_t* data, size_t size) {
+	uint8_t* const p = lhaData + lhaSize;
+	size_t const n = strlen(name), f = strlen(folder);
+	unsigned crc = 0, sum = 0;
+	for (size_t i = 0; i < size; i++) {
+		crc ^= data[i];
+		for (int b = 0; b < 8; b++) {
+			crc = crc >> 1 ^ (crc & 1 ? 0xA001 : 0);
+		}
+	}
+	size_t const extra = f + 3, all = size + extra;
+	memset(p, 0, 27 + n);
+	p[0] = (uint8_t) (25 + n);
+	memcpy(p + 2, "-lh0-", 5);
+	for (int i = 0; i < 4; i++) {
+		p[7 + i] = (uint8_t) (all >> 8 * i);
+		p[11 + i] = (uint8_t) (size >> 8 * i);
+	}
+	p[19] = 0x20, p[20] = 1, p[21] = (uint8_t) n;
+	memcpy(p + 22, name, n);
+	p[22 + n] = (uint8_t) crc, p[23 + n] = (uint8_t) (crc >> 8), p[24 + n] = 'A';
+	p[25 + n] = (uint8_t) extra, p[26 + n] = (uint8_t) (extra >> 8);
+	for (size_t i = 2; i < 27 + n; i++) {
+		sum += p[i];
+	}
+	p[1] = (uint8_t) sum;
+	uint8_t* q = p + 27 + n;
+	*q++ = 2;
+	for (size_t i = 0; i < f; i++) {
+		*q++ = (uint8_t) (folder[i] == '/' ? 0xFF : folder[i]);
+	}
+	*q++ = 0, *q++ = 0;
+	memcpy(q, data, size);
+	lhaSize = (size_t) (q - lhaData) + size;
+	lhaData[lhaSize] = 0;
+}
+
+static bool newer;
+static uint8_t* testSystem(void* with, const char* name, size_t* size) {
+	(void) with;
+	if (strcmp(name, "WHDLoad")) {
+		return NULL;
+	}
+	uint8_t* const p = calloc(1, 2000);
+	p[2] = 0x03, p[3] = 0xF3, p[100] = newer;
+	*size = newer ? 2000 : 1000;
+	return p;
+}
+
+struct Look { const char* path; uint32_t header, size; int files; };
+static void look(void* with, const char* path, uint32_t header, uint32_t size) {
+	struct Look* const l = with;
+	l->files++;
+	if (!strcmp(path, l->path)) {
+		l->header = header, l->size = size;
+	}
+}
+static const uint8_t* sectorNow(const void* with, uint32_t sector) { return ideSector(with, sector); }
+// What a file on the machine's disk has, -1 for none: its first byte and its size
+static long long fileNow(const struct WhdGame* g, const char* path, uint32_t* block) {
+	struct HardView const v = { sectorNow, &ami, g->disk.volume, g->disk.blocks, g->disk.root, g->touched };
+	struct Look l = { .path = path };
+	hardFiles(&v, look, &l);
+	if (!l.header) {
+		return -1;
+	}
+	uint8_t* const data = malloc(l.size + 1);
+	long long const v0 = hardRead(&v, l.header, data, l.size) ? (long long) data[l.size - 1] << 32 | l.size : -2;
+	free(data);
+	if (block) {
+		const uint8_t* const b = ideSector(&ami, g->disk.volume + l.header);
+		*block = g->disk.volume + ((uint32_t) b[308] << 24 | (uint32_t) b[309] << 16 | (uint32_t) b[310] << 8 | b[311]);
+	}
+	return v0;
+}
+
+static size_t iconPut(uint8_t* p, size_t at, const char* text) {
+	size_t const n = strlen(text) + 1;
+	p[at] = p[at + 1] = 0, p[at + 2] = (uint8_t) (n >> 8), p[at + 3] = (uint8_t) n;
+	memcpy(p + at + 4, text, n);
+	return at + 4 + n;
+}
+
+static void hardGames(void) {
+	static uint8_t big[60001], icon[1000];
+	static const char* const types[] = { "Slave=a name of more than thirty letters.slave", "(PAL)", "NTSC", "Custom1=$10", "QuitKey=$45", "Data=in \"it\"" };
+	memset(big, 7, sizeof(big));
+	// An icon with a window, a picture of 17 by 3 in two planes, and a program to open
+	icon[0] = 0xE3, icon[1] = 0x10;
+	icon[25] = icon[53] = icon[57] = icon[69] = 1;
+	size_t at = 78 + 56;
+	icon[at + 5] = 17, icon[at + 7] = 3, icon[at + 9] = 2, icon[at + 13] = 1;
+	at = iconPut(icon, at + 20 + 4 * 3 * 2, "C:WHDLoad");
+	icon[at + 3] = 4 * 7;
+	at += 4;
+	for (int i = 0; i < 6; i++) {
+		at = iconPut(icon, at, types[i]);
+	}
+	lhaSize = 0;
+	lhaAdd("Game/", "another.slave", big, 10);
+	lhaAdd("Game/", "Game.info", icon, at);
+	lhaAdd("Game/", "a name of more than thirty letters.slave", big, 20);
+	lhaAdd("Game/data/", "big", big, sizeof(big));
+	static struct WhdGame g;
+	check("a hard-disk game", whdMake(&g, lhaData, lhaSize, testSystem, NULL, NULL, 0), 1);
+	check("its slave", strcmp(g.slave, "Game/a name of more than thirty letters.slave"), 0);
+	check("its options", strcmp(g.options, " NTSC Custom1=\"16\" Data=\"in *\"it*\"\""), 0);
+	check("its machine", g.region, WHD_NTSC);
+	check("nothing's stored yet", g.stored, 0);
+
+	int const model = ami.model;
+	ami.model = AMI_A600;
+	ami.fastSize = 1 << 20;
+	whdStart(&g, &ami);
+	amiPower(&ami);
+	check("a file on its disk", fileNow(&g, "Game/data/big", NULL), 7ll << 32 | sizeof(big));
+	check("a name cut to thirty", fileNow(&g, "Game/a name of more than thirty lett", NULL), -1);
+	check("and what's left of it", fileNow(&g, "Game/a name of more than thirty let", NULL), 7ll << 32 | 20);
+	size_t size = 0;
+	check("no saves with nothing written", whdSaves(&g, &ami, &size) == NULL, 1);
+
+	// The disk through its registers
+	idePut(2, 1);
+	idePut(6, 0);
+	idePut(7, 0xEC);
+	ideWait();
+	check("the disk has something", ideGet(7), 0x58);
+	uint16_t words[256];
+	for (int i = 0; i < 256; i++) {
+		words[i] = amiRead(&ami, 0xDA0000, 1, 1);
+	}
+	check("and then no more", ideGet(7), 0x50);
+	check("its size", (words[60] >> 8 | (words[60] & 0xFF) << 8) | (words[61] >> 8 | (words[61] & 0xFF) << 8) << 16, g.disk.sectors);
+	ideSet(0, 1);
+	idePut(7, 0x20);
+	ideWait();
+	check("its first sector", amiRead(&ami, 0xDA0000, 1, 1) << 16 | amiRead(&ami, 0xDA0000, 1, 1), 0x5244534B);
+	ideSet(g.disk.sectors, 1);
+	idePut(7, 0x20);
+	ideWait();
+	check("one past its end", ideGet(7) << 8 | ideGet(1), 0x5110);
+	int number = 0;
+	amiWrite(&ami, 0xDE1000, 0, 1, 0);
+	for (int i = 0; i < 8; i++) {
+		number = number << 1 | amiRead(&ami, 0xDE1000, 1, 0) >> 15;
+	}
+	check("Gayle's number", number, 0xD0);
+
+	// The board of memory
+	check("the board", amiRead(&ami, 0xE80000, 1, 1) >> 12, 0xE);
+	check("its size", amiRead(&ami, 0xE80002, 1, 1) >> 12, 5);
+	amiWrite(&ami, 0xE8004A, 0x0000, 1, 0);
+	amiWrite(&ami, 0xE80048, 0x2000, 1, 0);
+	amiWrite(&ami, 0x2FFFFE, 0x5678, 1, 1);
+	check("its memory", amiRead(&ami, 0x2FFFFE, 1, 1), 0x5678);
+	check("and none after it", amiRead(&ami, 0x300000, 1, 1) != 0x5678, 1);
+
+	// Writing over a file's first block, a state from before that, and what's kept
+	size_t const all = amiStateSize(&ami);
+	uint8_t* const state = malloc(all);
+	amiSaveState(&ami, state);
+	uint32_t block = 0;
+	fileNow(&g, "Game/data/big", &block);
+	uint8_t sector[512];
+	memset(sector, 9, sizeof(sector));
+	ideSectorPut(block, sector);
+	check("a sector written", ideSector(&ami, block)[511], 9);
+	uint8_t* const saves = whdSaves(&g, &ami, &size);
+	check("is kept, with its file", (long long) size, 24 + 516 + 8 + 13 + (long long) sizeof(big));
+	uint8_t* const later = malloc(all);
+	amiSaveState(&ami, later);
+	check("the state from before", amiLoadState(&ami, state, all), 1);
+	check("takes it back", ideSector(&ami, block)[511], 7);
+	uint64_t const id = g.id;
+	amiHard(&ami, NULL, 0, NULL, 0);
+	whdFree(&g);
+
+	check("the game again", whdMake(&g, lhaData, lhaSize, testSystem, NULL, saves, size), 1);
+	check("on the same disk", g.id == id, 1);
+	whdStart(&g, &ami);
+	amiPower(&ami);
+	check("with what was written", ideSector(&ami, block)[511], 9);
+	check("a state from the time before", amiLoadState(&ami, later, all), 1);
+	check("still with it", ideSector(&ami, block)[511], 9);
+	size_t again = 0;
+	uint8_t* const same = whdSaves(&g, &ami, &again);
+	check("which is kept the same", again == size && !memcmp(same, saves, size), 1);
+	free(same);
+	// More than the states have room for
+	for (uint32_t i = 0; i < IDE_KEPT + 10; i++) {
+		sector[0] = (uint8_t) i;
+		ideStore(&ami, 1000 + i, sector);
+	}
+	check("what's too much goes on the disk", ideSector(&ami, 1000 + IDE_KEPT + 9)[0] == (uint8_t) (IDE_KEPT + 9) && ami.kept.count == IDE_KEPT, 1);
+	amiHard(&ami, NULL, 0, NULL, 0);
+	whdFree(&g);
+
+	newer = true;
+	check("with another WHDLoad", whdMake(&g, lhaData, lhaSize, testSystem, NULL, saves, size), 1);
+	check("it's another disk", g.id != id, 1);
+	whdStart(&g, &ami);
+	amiPower(&ami);
+	fileNow(&g, "Game/data/big", &block);
+	check("with the file as it was saved", ideSector(&ami, block)[511], 9);
+	check("and no state of the other's", amiLoadState(&ami, later, all), 0);
+	amiHard(&ami, NULL, 0, NULL, 0);
+	whdFree(&g);
+	newer = false;
+
+	// Spoilt saves, archives and disks: whatever comes of them, nothing past their ends
+	uint32_t seed = 7;
+	uint8_t* const spoilt = malloc(size > lhaSize ? size : lhaSize);
+	for (int i = 0; i < 120; i++) {
+		bool const archive = i & 1;
+		size_t const length = archive ? lhaSize : size;
+		memcpy(spoilt, archive ? lhaData : saves, length);
+		for (int n = 0; n < 6; n++) {
+			seed = seed * 1103515245 + 12345;
+			spoilt[(seed >> 8) % (n & 1 ? length : 700)] = (uint8_t) (seed >> 20);
+		}
+		if (whdMake(&g, archive ? spoilt : lhaData, archive ? length : lhaSize, testSystem, NULL, archive ? saves : spoilt, archive ? size : length)) {
+			whdStart(&g, &ami);
+			for (int n = 0; n < 60; n++) {
+				seed = seed * 1103515245 + 12345;
+				memset(sector, (int) (seed >> 24), sizeof(sector));
+				for (int b = 3; b < 512; b += 4) {
+					seed = seed * 1103515245 + 12345;
+					sector[b] = (uint8_t) (seed >> 16);
+				}
+				ideStore(&ami, g.disk.volume + (n & 1 ? g.disk.root + (seed >> 8) % 40 : (seed >> 8) % g.disk.blocks), sector);
+			}
+			free(whdSaves(&g, &ami, &again));
+			amiHard(&ami, NULL, 0, NULL, 0);
+			whdFree(&g);
+		}
+	}
+	lhaSize = 0;
+	lhaAdd("Game/", "readme", big, 10);
+	check("an archive with no game", whdMake(&g, lhaData, lhaSize, testSystem, NULL, NULL, 0) || !g.problem, 0);
+	free(spoilt);
+	free(state);
+	free(later);
+	free(saves);
+	ami.fastSize = 0;
+	ami.model = model;
+}
+
 int main(void) {
 	static uint8_t rom[AMI_ROM_SIZE / 2];
 	static const uint16_t program[] = {
@@ -841,6 +1116,7 @@ int main(void) {
 	disk();
 	trace();
 	addressErrors();
+	hardGames();
 	free(state);
 	free(again);
 	free(third);

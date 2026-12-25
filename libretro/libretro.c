@@ -67,7 +67,7 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"Applies when a game is loaded.",
 		NULL, "system", { { "a500", "Amiga 500" }, { "a500plus", "Amiga 500+" }, { "a600", "Amiga 600" }, { "a1200", "Amiga 1200" }, { NULL, NULL } }, "a500" },
 	{ "arq_ami_region", "Region", NULL,
-		"PAL: 50 frames a second, as most Amigas and their games are. NTSC: 60. Applies on Restart.",
+		"PAL: 50 frames a second, as most Amigas and their games are. NTSC: 60. A hard-disk game that asks for one gets it. Applies on Restart.",
 		NULL, "system", { { "pal", "PAL (50 Hz)" }, { "ntsc", "NTSC (60 Hz)" }, { NULL, NULL } }, "pal" },
 	{ "arq_ami_drives", "Floppy Drives", NULL,
 		"More drives hold the game's next disks, for games that look for them there. Each takes some memory, and a few "
@@ -543,13 +543,16 @@ static size_t hardKeptSize;
 static uint32_t hardSeen, hardSaved;
 static int hardQuiet;
 
+static bool ntsc(void) {
+	return whd.region == WHD_NTSC || (whd.region == WHD_ANY && optionIs(environ_cb, "arq_ami_region", "ntsc"));
+}
+
 static uint8_t* systemFile(void* with, const char* name, size_t* size) { (void) with; return arqSystemFile(environ_cb, name, size); }
-static const uint8_t* hardSector(const void* with, uint32_t sector) { return ideSector(with, sector); }
 
 static void hardKeep(void) {
 	hardSaved = ami.hardWrites;
 	size_t size = 0;
-	uint8_t* const now = whdSaves(&whd, hardSector, &ami, &size);
+	uint8_t* const now = whdSaves(&whd, &ami, &size);
 	if (!now || !hardPath[0] || (size == hardKeptSize && !memcmp(now, hardKept, size))) {
 		free(now);
 		return;
@@ -591,7 +594,7 @@ static void hardClose(void) {
 	if (ami.hard && ami.hardWrites != hardSaved) {
 		hardKeep();
 	}
-	amiHard(&ami, NULL, 0, NULL);
+	amiHard(&ami, NULL, 0, NULL, 0);
 	whdFree(&whd);
 	free(hardKept);
 	hardKept = NULL;
@@ -622,7 +625,7 @@ static bool hardOpen(const struct retro_game_info* game) {
 		hardKeptSize = 0;
 		return false;
 	}
-	amiHard(&ami, whd.disk.data, whd.disk.sectors, whd.touched);
+	whdStart(&whd, &ami);
 	hardSeen = hardSaved = ami.hardWrites;
 	hardQuiet = 0;
 	return true;
@@ -639,7 +642,6 @@ bool retro_load_game(const struct retro_game_info* game) {
 	ami.model = hard && ami.model != AMI_A600 ? AMI_A1200 : ami.model;
 	const char* const fast = optionValue(environ_cb, "arq_ami_fast");
 	ami.fastSize = !fast || !strcmp(fast, "auto") ? (hard ? 8u << 20 : 0) : (uint32_t) atoi(fast) << 20;
-	ami.ntsc = optionIs(environ_cb, "arq_ami_region", "ntsc");
 	ami.drives = drives();
 	ami.unexpanded = optionIs(environ_cb, "arq_ami_expansion", "disabled");
 	if (!findRom()) {
@@ -664,6 +666,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 			return false;
 		}
 	}
+	ami.ntsc = ntsc();
 	ami.startTime = playersTime();
 	ami.alone = sysconf(_SC_NPROCESSORS_ONLN) < 2;
 	amiPower(&ami);
@@ -688,7 +691,7 @@ void retro_unload_game(void) {
 }
 
 void retro_reset(void) {
-	ami.ntsc = optionIs(environ_cb, "arq_ami_region", "ntsc");
+	ami.ntsc = ntsc();
 	ami.drives = drives();
 	ami.unexpanded = optionIs(environ_cb, "arq_ami_expansion", "disabled");
 	disksDrives((unsigned) ami.drives - 1);

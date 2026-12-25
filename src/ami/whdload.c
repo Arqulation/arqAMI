@@ -153,6 +153,16 @@ static uint8_t* unpacked(const struct ArqLha* a) {
 	return p;
 }
 
+static bool option(const char* options, const char* wanted) {
+	size_t const length = strlen(wanted);
+	for (; strlen(options) >= length; options++) {
+		if (sameLetters(options, wanted, length) && (!options[length] || options[length] == ' ')) {
+			return true;
+		}
+	}
+	return false;
+}
+
 // The slave to start and its options: an icon's whose slave is there, the first beside the slave if there are more;
 // or without one the first slave
 static bool chooseSlave(struct WhdGame* g, const uint8_t* archive, size_t size) {
@@ -173,6 +183,7 @@ static bool chooseSlave(struct WhdGame* g, const uint8_t* archive, size_t size) 
 				if (!b.folder && same(b.path, path)) {
 					strcpy(g->slave, b.path);
 					strcpy(g->options, options);
+					g->region = option(options, " NTSC") ? WHD_NTSC : option(options, " PAL") ? WHD_PAL : WHD_ANY;
 					chosen = true;
 				}
 			}
@@ -211,11 +222,20 @@ static uint8_t* findWhdload(WhdSystem system, void* with, size_t* size) {
 	return p;
 }
 
-// --- What was saved: "arqAMIhd", 1, then for each file its path's length and its size, or ~0 for one that's gone, all
-// longs with the high byte first; its path and its contents
+// --- What was saved: "arqAMIhd", 2, the made disk's id (two longs), how many sectors were written and each one's number
+// and contents. The same disk is made of the same files, so they go back where they were, and save states still fit it.
+// Then the files that changed, for when WHDLoad or a Kickstart isn't the same and the disk isn't either: each one's
+// path's length and its size, or ~0 for one that's gone, its path and its contents. All longs, the high byte first
 
-enum { SAVES_HEAD = 12 };
+enum { SAVES_HEAD = 24, STORED = 4 + 512 };
 #define GONE UINT32_MAX
+static const char savesMark[13] = "arqAMIhd\0\0\0\2";
+
+static void putLong(uint8_t* p, uint32_t v) {
+	for (int i = 0; i < 4; i++) {
+		p[i] = (uint8_t) (v >> (24 - 8 * i));
+	}
+}
 
 static bool nextSave(const uint8_t* p, size_t size, size_t* at, char* path, const uint8_t** data, uint32_t* length) {
 	if (size - *at < 8) {
@@ -273,7 +293,19 @@ static void noteFile(void* with, const char* path, uint32_t header, uint32_t siz
 	}
 }
 
-bool whdMake(struct WhdGame* g, const uint8_t* archive, size_t size, WhdSystem system, void* with, const uint8_t* saves, size_t savesSize) {
+static uint64_t idOf(const struct AmiHard* d) {
+	uint64_t id = d->sectors;
+	for (size_t i = 0; i < (size_t) d->sectors * 512; i += 8) {
+		uint64_t v;
+		memcpy(&v, d->data + i, 8);
+		id = (id ^ v) * 0x9E3779B97F4A7C15u;
+		id ^= id >> 32;
+	}
+	return id;
+}
+
+// (files: where the saves' files start, or none of them)
+static bool makeDisk(struct WhdGame* g, const uint8_t* archive, size_t size, WhdSystem system, void* with, const uint8_t* saves, size_t savesSize, size_t files) {
 	memset(g, 0, sizeof(*g));
 	if (!chooseSlave(g, archive, size)) {
 		g->problem = "there's no WHDLoad game in this archive";
@@ -285,11 +317,8 @@ bool whdMake(struct WhdGame* g, const uint8_t* archive, size_t size, WhdSystem s
 		g->problem = "WHDLoad isn't in the system folder (the program WHDLoad, or WHDLoad_usr.lha from whdload.de)";
 		return false;
 	}
-	if (savesSize < SAVES_HEAD || memcmp(saves, "arqAMIhd\0\0\0\1", SAVES_HEAD)) {
-		savesSize = 0;
-	}
 	// What it all takes, a list of blocks to every 72 and a header each, and some to save on
-	size_t space = programSize + 5 * KICK_SPACE + savesSize + (4 << 20);
+	size_t space = programSize + 5 * KICK_SPACE + (files ? savesSize : 0) + (4 << 20);
 	struct ArqLha a;
 	arqLhaOpen(&a, archive, size);
 	while (arqLhaNext(&a)) {
@@ -322,7 +351,7 @@ bool whdMake(struct WhdGame* g, const uint8_t* archive, size_t size, WhdSystem s
 	char path[HARD_PATH];
 	const uint8_t* data;
 	uint32_t some;
-	for (size_t at = SAVES_HEAD; savesSize && nextSave(saves, savesSize, &at, path, &data, &some); ) {
+	for (size_t at = files; at && nextSave(saves, savesSize, &at, path, &data, &some); ) {
 		struct WhdFile* const f = findFile(g, path) ? NULL : addFile(g, path);
 		if (f) {
 			f->kept = true;
@@ -354,7 +383,42 @@ bool whdMake(struct WhdGame* g, const uint8_t* archive, size_t size, WhdSystem s
 	}
 	struct HardView const view = { made, &g->disk, g->disk.volume, g->disk.blocks, g->disk.root, g->touched };
 	hardFiles(&view, noteFile, g);
+	g->id = idOf(&g->disk);
 	return true;
+}
+
+bool whdMake(struct WhdGame* g, const uint8_t* archive, size_t size, WhdSystem system, void* with, const uint8_t* saves, size_t savesSize) {
+	if (!makeDisk(g, archive, size, system, with, NULL, 0, 0)) {
+		return false;
+	}
+	if (savesSize < SAVES_HEAD || memcmp(saves, savesMark, 12) || get(saves + 20, 4) > (savesSize - SAVES_HEAD) / STORED) {
+		return true;
+	}
+	uint32_t const stored = get(saves + 20, 4);
+	size_t const files = SAVES_HEAD + (size_t) stored * STORED;
+	if (((uint64_t) get(saves + 12, 4) << 32 | get(saves + 16, 4)) != g->id) {
+		whdFree(g);
+		return makeDisk(g, archive, size, system, with, saves, savesSize, files);
+	}
+	g->sectors = malloc(files - SAVES_HEAD + 1);
+	if (!g->sectors) {
+		whdFree(g);
+		g->problem = "there isn't the memory for what was saved";
+		return false;
+	}
+	memcpy(g->sectors, saves + SAVES_HEAD, files - SAVES_HEAD);
+	g->stored = stored;
+	return true;
+}
+
+void whdStart(struct WhdGame* g, struct Ami* ami) {
+	amiHard(ami, g->disk.data, g->disk.sectors, g->touched, g->id);
+	for (uint32_t i = 0; i < g->stored; i++) {
+		const uint8_t* const p = g->sectors + (size_t) i * STORED;
+		if (get(p, 4) < g->disk.sectors) {
+			ideStore(ami, get(p, 4), p + 4);
+		}
+	}
 }
 
 // --- Keeping what's changed
@@ -379,10 +443,8 @@ static void put(struct Keep* k, const char* path, uint32_t size, uint32_t header
 		k->out = more, k->room = room;
 	}
 	uint8_t* const p = k->out + k->at;
-	for (int i = 0; i < 4; i++) {
-		p[i] = (uint8_t) (name >> (24 - 8 * i));
-		p[4 + i] = (uint8_t) (size >> (24 - 8 * i));
-	}
+	putLong(p, (uint32_t) name);
+	putLong(p + 4, size);
 	memcpy(p + 8, path, name);
 	if (size == GONE || hardRead(k->view, header, p + 8 + name, size)) {
 		k->at += all;
@@ -400,14 +462,40 @@ static void keepFile(void* with, const char* path, uint32_t header, uint32_t siz
 	}
 }
 
-uint8_t* whdSaves(struct WhdGame* g, const uint8_t* (*sector)(const void*, uint32_t), const void* with, size_t* size) {
-	struct HardView const view = { sector, with, g->disk.volume, g->disk.blocks, g->disk.root, g->touched };
-	struct Keep k = { .game = g, .view = &view, .room = 65536 };
+static const uint8_t* current(const void* with, uint32_t sector) { return ideSector(with, sector); }
+
+// Whether a sector was written on the disk itself, there being too many to keep apart
+static bool onDisk(const struct WhdGame* g, const struct Ami* ami, uint32_t n) {
+	return (g->touched[n >> 3] >> (n & 7) & 1) && ideSector(ami, n) == ami->hard + (size_t) n * 512;
+}
+
+uint8_t* whdSaves(struct WhdGame* g, const struct Ami* ami, size_t* size) {
+	struct HardView const view = { current, ami, g->disk.volume, g->disk.blocks, g->disk.root, g->touched };
+	uint32_t stored = ami->kept.count;
+	for (uint32_t i = 0; i < g->disk.sectors; i++) {
+		stored += onDisk(g, ami, i);
+	}
+	struct Keep k = { .game = g, .view = &view, .at = SAVES_HEAD + (size_t) stored * STORED };
+	k.room = k.at + 65536;
 	k.out = malloc(k.room);
 	if (!k.out) {
 		return NULL;
 	}
-	memcpy(k.out, "arqAMIhd\0\0\0\1", k.at = SAVES_HEAD);
+	memcpy(k.out, savesMark, 12);
+	putLong(k.out + 12, (uint32_t) (g->id >> 32));
+	putLong(k.out + 16, (uint32_t) g->id);
+	putLong(k.out + 20, stored);
+	// (Those that the save states have come first, to be theirs again)
+	uint8_t* to = k.out + SAVES_HEAD;
+	for (uint32_t i = 0; i < ami->kept.count + g->disk.sectors; i++) {
+		uint32_t const n = i < ami->kept.count ? ami->kept.at[i] : i - ami->kept.count;
+		if (i < ami->kept.count || onDisk(g, ami, n)) {
+			putLong(to, n);
+			memcpy(to + 4, ideSector(ami, n), 512);
+			to += STORED;
+		}
+	}
+	size_t const files = k.at;
 	for (size_t i = 0; i < g->count; i++) {
 		g->files[i].seen = false;
 	}
@@ -417,7 +505,7 @@ uint8_t* whdSaves(struct WhdGame* g, const uint8_t* (*sector)(const void*, uint3
 			put(&k, g->files[i].path, GONE, 0);
 		}
 	}
-	if (k.bad || k.at == SAVES_HEAD) {
+	if (k.bad || (!stored && k.at == files)) {
 		free(k.out);
 		return NULL;
 	}
@@ -431,6 +519,7 @@ void whdFree(struct WhdGame* g) {
 	}
 	free(g->files);
 	free(g->touched);
+	free(g->sectors);
 	free(g->disk.data);
 	const char* const problem = g->problem;
 	memset(g, 0, sizeof(*g));

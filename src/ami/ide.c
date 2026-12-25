@@ -113,7 +113,7 @@ const uint8_t* ideSector(const struct Ami* a, uint32_t sector) {
 	return n < a->kept.count ? a->kept.data[n] : a->hard + (size_t) sector * IDE_SECTOR;
 }
 
-static void sectorWrite(struct Ami* a, uint32_t sector, const uint8_t* data) {
+void ideStore(struct Ami* a, uint32_t sector, const uint8_t* data) {
 	uint32_t const n = keptAt(a, sector);
 	uint8_t* const to = n < IDE_KEPT ? a->kept.data[n] : a->hard + (size_t) sector * IDE_SECTOR;
 	if (n == a->kept.count && n < IDE_KEPT) {
@@ -190,7 +190,7 @@ static void writeBlock(struct Ami* a) {
 			finish(d, NOT_FOUND);
 			return;
 		}
-		sectorWrite(a, sector, d->block + i * IDE_SECTOR);
+		ideStore(a, sector, d->block + i * IDE_SECTOR);
 		step(d);
 	}
 	d->left = (uint16_t) (d->left - n);

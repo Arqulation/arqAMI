@@ -104,7 +104,7 @@ uint32_t amiRomCrc(const uint8_t* data, size_t size);
 // Puts a disk in a drive (NULL takes it out). It stays the caller's, to close once it's out.
 void amiInsert(struct Ami* ami, int drive, struct ArqDisk* disk);
 // Gives the A600 or A1200 a hard disk, of 512 bytes a sector, before power; it stays the caller's. NULL takes it away
-void amiHard(struct Ami* ami, uint8_t* data, uint32_t sectors, uint8_t* touched);
+void amiHard(struct Ami* ami, uint8_t* data, uint32_t sectors, uint8_t* touched, uint64_t disk);
 void amiPower(struct Ami* ami);
 void amiReset(struct Ami* ami);   // the same, but the battery clock goes on
 void amiRunFrame(struct Ami* ami);

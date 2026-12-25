@@ -52,11 +52,12 @@ void amiInsert(struct Ami* a, int drive, struct ArqDisk* disk) {
 	}
 }
 
-void amiHard(struct Ami* a, uint8_t* data, uint32_t sectors, uint8_t* touched) {
+void amiHard(struct Ami* a, uint8_t* data, uint32_t sectors, uint8_t* touched, uint64_t disk) {
 	a->hard = data;
 	a->hardSectors = data ? sectors : 0;
 	a->hardTouched = touched;
 	memset(&a->kept, 0, sizeof(a->kept));
+	a->kept.disk = disk;
 }
 
 // --- The 68000's bus
@@ -326,6 +327,11 @@ bool amiLoadState(struct Ami* a, const void* in, size_t size) {
 	uint8_t head[STATE_HEAD];
 	stateHead(a, head);
 	if (size < amiStateSize(a) || memcmp(p, head, STATE_HEAD)) {
+		return false;
+	}
+	uint64_t disk;
+	memcpy(&disk, p + amiStateSize(a) - sizeof(a->kept), sizeof(disk));
+	if (a->hard && disk != a->kept.disk) {
 		return false;
 	}
 	p += STATE_HEAD;

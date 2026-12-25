@@ -15,6 +15,7 @@ struct Ami;
 // disk itself, and loading an older state doesn't take that back
 enum { IDE_KEPT = 2048 };
 struct AmiKept {
+	uint64_t disk;                 // which disk it is, so that a state only goes with its own
 	uint32_t count, at[IDE_KEPT];
 	uint8_t data[IDE_KEPT][512];
 };
@@ -40,6 +41,7 @@ void ideWrite(struct Ami* ami, uint32_t address, uint16_t data, bool upper, bool
 void ideLine(struct Ami* ami);               // at the start of each of the picture's lines
 bool ideAsks(const struct Ami* ami);         // whether it holds the interrupt line it shares with CIA A
 const uint8_t* ideSector(const struct Ami* ami, uint32_t sector);   // as it is now
+void ideStore(struct Ami* ami, uint32_t sector, const uint8_t* data);
 void ideLoaded(struct Ami* ami);
 
 #endif
