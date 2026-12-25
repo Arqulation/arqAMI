@@ -2917,6 +2917,9 @@ void chipsReset(struct Ami* a) {
 	ciasRun(a);
 	ciaReset(&a->m.cia[0]);
 	ciaReset(&a->m.cia[1]);
+	// (The A500's late carry passes 0 at line 4,096, where the system leaves an alarm. A game made to start on the
+	// A1200, which never clears that, couldn't run if its chips did the same)
+	a->m.cia[0].carryAtOnce = a->m.cia[1].carryAtOnce = aga(a);
 	for (int i = 0; i < 4; i++) {
 		c->drive[i].motor = 0;
 	}
@@ -3014,6 +3017,7 @@ void chipsLoaded(struct Ami* a) {
 	}
 	for (int i = 0; i < 2; i++) {
 		a->m.cia[i].kind = CIA_8520;
+		a->m.cia[i].carryAtOnce = aga(a);
 		a->m.cia[i].irq &= 1;
 	}
 	c->selected = c->selected < a->drives && a->disks[c->selected] ? c->selected : NO_DRIVE;

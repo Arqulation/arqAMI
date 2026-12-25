@@ -635,7 +635,11 @@ static void ecs(void) {
 
 // AGA: the A1200's chips. The fetches' words are vAmigaTS's fmode01 to 11o, by its photos of one
 static void aga(void) {
+	amiPower(&ami);
+	check("the A500's CIAs carry late", ami.m.cia[0].carryAtOnce | ami.m.cia[1].carryAtOnce, 0);
 	ami.model = AMI_A1200;
+	amiPower(&ami);
+	check("the A1200's don't", ami.m.cia[0].carryAtOnce & ami.m.cia[1].carryAtOnce, 1);
 	amiPower(&ami);
 	frames(1);
 	check("Alice's number, which some games want", amiRead(&ami, 0xDFF004, 1, 1) & 0x7F00, 0x2300);
