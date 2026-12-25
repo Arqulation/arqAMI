@@ -44,15 +44,20 @@ every game of its kind starts and answers input.
 - [x] The battery clock of the A500+ and of the A500's memory expansion
 - [x] AGA: 8 bitplanes, 256 colours of 24 bits, HAM8, wide fetches, 64-dot sprites, lines doubled, against photos of an A1200
 - [x] The 68EC020 (Arqulators): its instructions, cache and the bus of an A1200. How long its ROM takes is a guess
-- [ ] The A1200 at full speed on the slowest handheld. A recompiler only if measuring there says it's needed
+- [x] The A1200 at full speed on the slowest handheld, the picture drawn on a second core. Left: single frames over 20 ms
 - [ ] The left edge of a sprite at a line's first bitplane word, which photos of every model have a dot or two sooner
-- [ ] Gayle's IDE port, fast memory, the battery clock
+- [x] Gayle's IDE port, and fast memory on an expansion board
+- [ ] The battery clock
 
 ## 3. Hard-disk games
 
-- [ ] .lha archives (new in Arqulators, `disc/`)
-- [ ] A disk made in memory from the archive and booted from the machine's own IDE port with Kickstart's
+- [x] .lha archives (Arqulators, `disc/`)
+- [x] A disk made in memory from the archive and booted from the machine's own IDE port with Kickstart's
       driver. WHDLoad itself is read from the system folder and never shipped
+- [x] A game's own options, from its icon
+- [x] What a game writes, in the save states and kept with the saves
+- [ ] An archive's other programs, such as a game's separate setup
+- [ ] More than 8 MB of memory, which the largest installs ask for
 
 ## 4. CD32 and CDTV
 
