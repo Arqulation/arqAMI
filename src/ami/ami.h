@@ -40,6 +40,7 @@ struct AmiInput {
 struct AmiModelInfo {
 	const char* key;        // the option's value
 	const char* name;
+	enum AmiChipSet { AMI_OCS, AMI_ECS, AMI_AGA } chipSet;
 	uint32_t chipSize, slowSize;
 	uint32_t roms[4];       // the CRC-32s of the Kickstarts it runs, the best first, 0 after the last
 	bool ready;             // whether arqAMI runs it yet

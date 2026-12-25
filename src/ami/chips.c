@@ -22,6 +22,10 @@ enum { FIRST_CLOCK = 0x35, WRAP_CLOCK = 14, COUNT_CLOCK = 2 };   // the picture'
 
 static bool dma(const struct AmiChips* c, unsigned which) { return (c->dmacon & (DMA_ALL | which)) == (DMA_ALL | which); }
 
+static bool ecs(const struct Ami* a) { return amiModels[a->model].chipSet >= AMI_ECS; }
+// Whether a field has 60 Hz's lines: as the machine was sold, or as the ECS's BEAMCON0 has it
+bool chipsSixty(const struct Ami* a) { return ecs(a) ? !(a->m.chips.beamcon & 0x20) : a->ntsc; }
+
 static uint32_t chipMask(const struct Ami* a) { return amiModels[a->model].chipSize - 2; }
 static uint16_t fetch(struct Ami* a, uint32_t at) {
 	const uint8_t* const p = a->chip + (at & chipMask(a));
@@ -581,32 +585,18 @@ static void collide(struct AmiChips* c, unsigned planes, unsigned sprites) {
 	}
 }
 
-// One low-resolution dot: two of the picture's
-static void dot(struct AmiChips* c, uint32_t x, uint32_t* out) {
-	if (x == c->windowOpens) {
-		c->windowOn = 1;
-	}
-	if (x == (0x100u | c->windowCloses)) {
-		c->windowOn = 0;
-	}
-	bool const high = c->mode & 0x8000;
-	unsigned const at = (x - 1) & (high ? 7 : 15), late = high ? 7 : 15;
-	if (c->planesNew & 1 && at == (c->con1 & late)) {
-		c->shift[0] = c->planesHeld[0], c->shift[2] = c->planesHeld[2], c->shift[4] = c->planesHeld[4];
-		c->planesNew &= 2;
-	}
-	if (c->planesNew & 2 && at == (c->con1 >> 4 & late)) {
-		c->shift[1] = c->planesHeld[1], c->shift[3] = c->planesHeld[3], c->shift[5] = c->planesHeld[5];
-		c->planesNew &= 1;
-	}
-	// The sprites
+// The ECS's Denise can have black outside the window and until the line's first bitplane word (vAmigaTS's spredge and
+// sprgate), and do without half brightness. (What an older one hasn't got isn't written to it)
+static bool borderBlack(const struct AmiChips* c) { return !(c->windowOn && c->planesSeen) && c->mode & 1 && c->con3 & 0x20; }
+static bool halfBrite(const struct AmiChips* c) { return !(c->con2 & 0x200); }
+
+// The next dot of every sprite that's being drawn: which of them have a colour there, the colour register of the one in
+// front and its place, 8 for none
+struct SpriteDot { unsigned those, color, front; };
+static struct SpriteDot spriteDot(struct AmiChips* c) {
 	unsigned sprites = 0, spriteColor = 0, front = 8;
 	for (int n = 7; n >= 0; n--) {
 		struct AmiSprite* const s = &c->sprite[n];
-		if (s->armed && x == s->dot) {
-			s->shiftA = s->dataA, s->shiftB = s->dataB;
-			s->left = 16;
-		}
 		if (!s->left) {
 			continue;
 		}
@@ -628,9 +618,84 @@ static void dot(struct AmiChips* c, uint32_t x, uint32_t* out) {
 			front = (unsigned) n >> 1;
 		}
 	}
+	return (struct SpriteDot) { sprites, spriteColor, front };
+}
+
+// How many low-resolution dots a word of a bitplane lasts, less one
+static unsigned wordDots(uint16_t mode) { return mode & 0x40 ? 3 : mode & 0x8000 ? 7 : 15; }
+
+// A low-resolution dot in super-high resolution, which has four pixels: two of the picture's, each with the colours of
+// two. The first shares a colour register with the third and the second with the fourth, by the bits of both; the
+// earlier one has the high two bits of each colour and the later one the low two (vAmigaTS's shspot and shramp, on an
+// A500+. Which of them has the high ones is by the manual's table). A sprite's dots are half as wide as in the other
+// resolutions, so there are two; those of the last four sprites don't show (spralign and diwclip1, where they are also
+// the ones that start in the right half)
+static uint32_t superColor(uint32_t one, uint32_t two) { return (one & two) + (((one ^ two) & 0xFEFEFE) >> 1); }
+static uint32_t superHalf(uint16_t color, int shift) {
+	unsigned const c = color >> shift;
+	return (uint32_t) ((c >> 8 & 3) * 0x55) << 16 | (uint32_t) ((c >> 4 & 3) * 0x55) << 8 | (uint32_t) ((c & 3) * 0x55);
+}
+static unsigned superDot(struct AmiChips* c, const struct SpriteDot* sprite, uint32_t* out) {
+	unsigned const count = c->mode >> 12 & 7;
+	unsigned pixel[4], seen = 0;
+	for (int i = 0; i < 4; i++) {
+		pixel[i] = (unsigned) (c->shift[0] >> 15) | (unsigned) (c->shift[1] >> 15) << 1;
+		pixel[i] &= c->windowOn ? count > 1 ? 3u : count : 0u;
+		seen |= pixel[i];
+		for (int p = 0; p < 6; p++) {
+			c->shift[p] = (uint16_t) (c->shift[p] << 1);
+		}
+	}
+	uint16_t color[2][2];   // of the first two pixels and the last two
+	for (int i = 0; i < 4; i++) {
+		const struct SpriteDot* const s = sprite ? &sprite[i >> 1] : NULL;
+		bool const over = s && s->front < 2 && c->windowOn && c->planesSeen && (!pixel[i] || s->front < (c->con2 >> 3 & 7u));
+		color[i >> 1][i & 1] = c->color[over ? 16 | (sprite[1].color & 3) << 2 | (sprite[0].color & 3) : pixel[i | 2] << 2 | pixel[i & 1]];
+	}
+	if (out) {
+		bool const black = borderBlack(c);
+		out[0] = black ? 0 : superColor(superHalf(color[0][0], 2), superHalf(color[0][1], 2));
+		out[1] = black ? 0 : superColor(superHalf(color[1][0], 0), superHalf(color[1][1], 0));
+	}
+	return seen;
+}
+
+// One low-resolution dot: two of the picture's
+static void dot(struct AmiChips* c, uint32_t x, uint32_t* out) {
+	if (x == c->windowOpens) {
+		c->windowOn = 1;
+	}
+	if (x == c->windowCloses) {
+		c->windowOn = 0;
+	}
+	bool const high = c->mode & 0x8000;
+	unsigned const late = wordDots(c->mode), at = (x - 1) & late;
+	if (c->planesNew & 1 && at == (c->con1 & late)) {
+		c->shift[0] = c->planesHeld[0], c->shift[2] = c->planesHeld[2], c->shift[4] = c->planesHeld[4];
+		c->planesNew &= 2;
+	}
+	if (c->planesNew & 2 && at == (c->con1 >> 4 & late)) {
+		c->shift[1] = c->planesHeld[1], c->shift[3] = c->planesHeld[3], c->shift[5] = c->planesHeld[5];
+		c->planesNew &= 1;
+	}
+	for (int n = 0; n < 8; n++) {
+		struct AmiSprite* const s = &c->sprite[n];
+		if (s->armed && x == s->dot) {
+			s->shiftA = s->dataA, s->shiftB = s->dataB;
+			s->left = 16;
+		}
+	}
+	struct SpriteDot const sprite = spriteDot(c);
+	unsigned const spriteColor = sprite.color, front = sprite.front;
+	unsigned sprites = sprite.those;
 	unsigned const count = c->mode >> 12 & 7;
 	unsigned seen = 0;
-	for (int half = 0; half < 2; half++) {
+	if (c->mode & 0x40) {
+		struct SpriteDot const both[2] = { sprite, spriteDot(c) };
+		sprites |= both[1].those;
+		seen = superDot(c, both, out);
+	}
+	for (int half = 0; half < 2 && !(c->mode & 0x40); half++) {
 		unsigned planes = 0;
 		if (high || !half) {
 			for (unsigned p = 0; p < 6; p++) {
@@ -663,7 +728,7 @@ static void dot(struct AmiChips* c, uint32_t x, uint32_t* out) {
 				color = c->held;
 			} else {
 				color = c->color[planes & 31];
-				color = planes & 32 ? color >> 1 & 0x777 : color;
+				color = planes & 32 && halfBrite(c) ? color >> 1 & 0x777 : color;
 			}
 			shown = !planes || front < (c->con2 >> 3 & 7u);
 		}
@@ -671,17 +736,17 @@ static void dot(struct AmiChips* c, uint32_t x, uint32_t* out) {
 			color = c->color[spriteColor & 31];
 		}
 		if (out) {
-			out[half] = rgb(color);
+			out[half] = borderBlack(c) ? 0 : rgb(color);
 		}
 	}
-	if (c->windowOn) {
+	if (c->windowOn && c->planesSeen) {
 		collide(c, seen, sprites);
 	}
 }
 
 // The line of the picture that the beam draws, NULL when it's out of it
 static uint32_t* pictureLine(struct Ami* a, uint32_t line) {
-	uint32_t const first = a->ntsc ? 21 : 25;
+	uint32_t const first = chipsSixty(a) ? 21 : 25;
 	uint32_t const y = (line - first) * 2 + (a->m.chips.con0 & 4 && !a->m.chips.longField);
 	return line >= first && y < AMI_HEIGHT ? a->picture + y * AMI_WIDTH : NULL;
 }
@@ -714,6 +779,15 @@ static void paletteSet(struct Ami* a, unsigned n) {
 // Dots with no sprite in them, up to 16 (8 in high resolution) unless nothing's left of the bitplanes
 static void plain(struct Ami* a, unsigned dots, uint32_t* out) {
 	struct AmiChips* const c = &a->m.chips;
+	if (c->mode & 0x40) {
+		for (unsigned i = 0; i < dots; i++) {
+			unsigned const seen = superDot(c, NULL, out ? out + 2 * i : NULL);
+			if (c->windowOn && c->planesSeen) {
+				collide(c, seen, 0);
+			}
+		}
+		return;
+	}
 	bool const high = c->mode & 0x8000;
 	unsigned const count = c->mode >> 12 & 7, planes = count < 6 ? count : 6, mask = c->clxcon >> 6 & 0x3F;
 	bool const hold = (c->mode & 0xC00) == 0x800 && count >= 5;
@@ -730,12 +804,13 @@ static void plain(struct Ami* a, unsigned dots, uint32_t* out) {
 		}
 	}
 	if (!c->windowOn || !(bits[0] | bits[1])) {
-		if (c->windowOn && !(c->clxcon & mask)) {
+		if (c->windowOn && c->planesSeen && !(c->clxcon & mask)) {
 			c->clxdat |= 1;
 		}
 		c->held = hold ? c->color[0] : c->held;
+		uint32_t const border = borderBlack(c) ? 0 : a->palette[0];
 		for (unsigned i = 0; out && i < 2 * dots; i++) {
-			out[i] = a->palette[0];
+			out[i] = border;
 		}
 		return;
 	}
@@ -777,6 +852,10 @@ static void plain(struct Ami* a, unsigned dots, uint32_t* out) {
 		for (unsigned i = 0; i < step; i++) {
 			at[i] = front[at[i]];
 		}
+	} else if (!halfBrite(c)) {
+		for (unsigned i = 0; i < step; i++) {
+			at[i] &= 31;
+		}
 	}
 	if (high) {
 		for (unsigned i = 0; i < step; i++) {
@@ -794,8 +873,8 @@ static uint32_t sooner(uint32_t most, uint32_t x, uint32_t event) { return event
 // Dots in a row, from Denise's count x, with nothing written to it meanwhile
 static void dots(struct Ami* a, uint32_t x, uint32_t n, uint32_t* out) {
 	struct AmiChips* const c = &a->m.chips;
-	uint32_t const open = c->windowOpens, close = 0x100u | c->windowCloses;
-	bool const high = c->mode & 0x8000;
+	uint32_t const open = c->windowOpens, close = c->windowCloses;
+	unsigned const late = wordDots(c->mode);
 	while (n) {
 		// Where sprites are, one at a time
 		bool sprites = false;
@@ -816,7 +895,6 @@ static void dots(struct Ami* a, uint32_t x, uint32_t n, uint32_t* out) {
 		while (most) {
 			c->windowOn = x == open ? 1 : c->windowOn;
 			c->windowOn = x == close ? 0 : c->windowOn;
-			unsigned const late = high ? 7 : 15;
 			uint32_t run = sooner(sooner(most, x, open), x, close);
 			if (c->planesNew) {
 				unsigned const at = x - 1, one = (c->con1 - at) & late, two = ((c->con1 >> 4) - at) & late;
@@ -846,7 +924,7 @@ static void dots(struct Ami* a, uint32_t x, uint32_t n, uint32_t* out) {
 enum { LATE = 3 };
 
 static void deniseWrite(struct AmiChips* c, uint32_t reg, uint16_t data) {
-	if (reg >= 0x140) {
+	if (reg >= 0x140 && reg < 0x180) {
 		struct AmiSprite* const s = &c->sprite[(reg - 0x140) >> 3 & 7];
 		switch (reg >> 1 & 3) {
 		case 0: s->dot = (uint16_t) ((data & 0xFF) << 1 | (s->dot & 1)); break;
@@ -857,12 +935,29 @@ static void deniseWrite(struct AmiChips* c, uint32_t reg, uint16_t data) {
 		return;
 	}
 	switch (reg) {
-	case 0x08E: c->windowOpens = (uint8_t) data; break;
-	case 0x090: c->windowCloses = (uint8_t) data; break;
+	case 0x08E:
+		c->windowOpens = data & 0xFF;
+		break;
+	case 0x090:
+		c->windowCloses = (data & 0xFF) | 0x100;
+		break;
+	case 0x1E4:
+		c->windowOpens = (uint16_t) ((c->windowOpens & 0xFF) | (data & 0x20) << 3);
+		c->windowCloses = (uint16_t) ((c->windowCloses & 0xFF) | (data & 0x2000) >> 5);
+		break;
+	case 0x106: c->con3 = data; break;
 	case 0x098: c->clxcon = data; break;
 	case 0x100: c->mode = data; break;
 	case 0x102: c->con1 = data; break;
 	case 0x104: c->con2 = data; break;
+	}
+}
+
+static void planesArrive(struct AmiChips* c) {
+	if (c->planesTrip == 1) {
+		c->planesTrip = 0;
+		memcpy(c->planesHeld, c->planesOnWay, sizeof(c->planesHeld));
+		c->planesNew = 3, c->planesSeen = 1;
 	}
 }
 
@@ -874,11 +969,7 @@ static void denise(struct Ami* a) {
 	c->drawn = c->drawTo;
 	while (h < end) {
 		uint32_t n = end - h;
-		if (c->planesTrip == 1) {
-			c->planesTrip = 0;
-			memcpy(c->planesHeld, c->planesOnWay, sizeof(c->planesHeld));
-			c->planesNew = 3, c->planesSeen = 1;
-		}
+		planesArrive(c);
 		if (c->planesTrip && n > c->planesTrip - 1u) {
 			n = c->planesTrip - 1u;
 		}
@@ -947,6 +1038,7 @@ static void deniseStart(struct Ami* a) {
 static void planesFetched(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
 	denise(a);
+	planesArrive(c);   // (in super-high resolution there are some every two clocks)
 	memcpy(c->planesOnWay, c->planes, sizeof(c->planesOnWay));
 	c->planesTrip = LATE;
 }
@@ -975,16 +1067,18 @@ static bool planeSlot(struct Ami* a, uint16_t h) {
 	if (!c->fetchAt && c->fetchLast & FETCH_STOP) {
 		c->fetchLast = FETCH_LAST;
 	}
-	static const uint8_t low[8] = { 0, 4, 6, 2, 0, 3, 5, 1 }, high[8] = { 4, 2, 3, 1, 4, 2, 3, 1 };
-	bool const hires = c->con0 & 0x8000;
-	unsigned const at = c->fetchAt, plane = (hires ? high : low)[at], count = c->con0 >> 12 & 7;
-	bool const last = c->fetchLast & FETCH_LAST && (!hires || at >= 4);
+	static const uint8_t low[8] = { 0, 4, 6, 2, 0, 3, 5, 1 }, high[8] = { 4, 2, 3, 1, 4, 2, 3, 1 },
+		super[8] = { 2, 1, 2, 1, 2, 1, 2, 1 };
+	bool const shres = c->con0 & 0x40, hires = c->con0 & 0x8000 && !shres;
+	unsigned const at = c->fetchAt, plane = (shres ? super : hires ? high : low)[at], count = c->con0 >> 12 & 7;
+	bool const last = c->fetchLast & FETCH_LAST && at >= (shres ? 6u : hires ? 4u : 0u);
 	c->fetchAt = (at + 1) & 7;
 	if (!c->fetchAt && c->fetchLast & FETCH_LAST) {
 		c->fetching = 0;
 	}
-	// (Seven planes fetch four, and a high-resolution picture has no more)
-	if (!plane || plane > (count == 7 ? 4 : count) || !dma(c, DMA_PLANES)) {
+	// (Seven planes fetch four. High resolution with more than it has slots for fetches none: vAmigaTS's modes0 and
+	// shres00)
+	if (!plane || plane > (count == 7 ? 4 : count) || count > (shres ? 2u : hires ? 4u : 7u) || !dma(c, DMA_PLANES)) {
 		return false;
 	}
 	uint32_t* const p = &c->planePointer[plane - 1];
@@ -1033,7 +1127,7 @@ static bool spriteSlot(struct Ami* a, uint16_t h) {
 	struct AmiChips* const c = &a->m.chips;
 	unsigned const at = (h - 0x15u) >> 1, second = at & 1;
 	struct AmiSprite* const s = &c->sprite[at >> 1];
-	uint16_t const first = a->ntsc ? 20 : 25;
+	uint16_t const first = chipsSixty(a) ? 20 : 25;
 	if (c->v <= first) {
 		s->on = 0;
 	}
@@ -1129,7 +1223,7 @@ static bool copperSlot(struct Ami* a, bool taken) {
 			if (skip) {
 				break;
 			}
-			if (reg < (c->copDanger ? 0x40 : 0x80)) {
+			if (reg < (!c->copDanger ? 0x80u : ecs(a) ? 0 : 0x40u)) {
 				c->copState = COP_OFF;
 			} else {
 				writeRegister(a, reg, c->copWord[1], c->clock + 1);   // (Paula has it a clock after the 68000 would give it)
@@ -1178,10 +1272,10 @@ static void loadB(struct AmiBlitter* b, uint16_t data) {
 // A copy that uses A, or only D, starts a clock sooner than others, and takes one more before its last word goes out
 static bool blitEarly(const struct AmiBlitter* b) { return b->con0 & 0x800 || !(b->con0 & 0x600); }
 
-static void blitStart(struct AmiChips* c, uint16_t size) {
+static void blitStart(struct AmiChips* c, unsigned width, unsigned height) {
 	struct AmiBlitter* const b = &c->blit;
-	b->width = size & 63 ? size & 63 : 64;
-	b->height = size >> 6 ? size >> 6 : 1024;
+	b->width = (uint16_t) width;
+	b->height = (uint16_t) height;
 	b->x = b->y = b->step = b->hasResult = b->ending = b->starved = 0;
 	b->oldA = b->oldB = 0;
 	b->busy = b->zero = 1;
@@ -1303,6 +1397,13 @@ static bool lineSlot(struct Ami* a, struct AmiBlitter* b, bool taken) {
 	return used;
 }
 
+static void blitStore(struct Ami* a) {
+	const struct AmiBlitter* const b = &a->m.chips.blit;
+	if (!ecs(a) || !(b->con1 & 0x80)) {   // (the ECS's can do without)
+		store(a, b->resultAt, b->result);
+	}
+}
+
 static bool blitSlot(struct Ami* a, bool taken) {
 	struct AmiChips* const c = &a->m.chips;
 	struct AmiBlitter* const b = &c->blit;
@@ -1326,7 +1427,7 @@ static bool blitSlot(struct Ami* a, bool taken) {
 		} else if (!b->hasResult) {
 			b->busy = 0;
 		} else if (!taken) {
-			store(a, b->resultAt, b->result);
+			blitStore(a);
 			b->busy = b->hasResult = 0;
 			used = true;
 		}
@@ -1342,7 +1443,7 @@ static bool blitSlot(struct Ami* a, bool taken) {
 		if (slot != '-' && !(slot == 'D' && !b->hasResult)) {
 			used = true;
 			if (slot == 'D') {
-				store(a, b->resultAt, b->result);
+				blitStore(a);
 				b->hasResult = 0;
 			} else {
 				int const n = slot - 'A';
@@ -1379,7 +1480,7 @@ static void lineStart(struct Ami* a) {
 	if (++c->v >= c->fieldLines + 256u) {
 		c->v = 0;
 		c->longField = c->con0 & 4 ? !c->longField : c->longField;
-		c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
+		c->fieldLines = (uint8_t) ((chipsSixty(a) ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
 		copperJump(c, 0);
 		raise(a, INT_VBLANK);
 	}
@@ -1396,9 +1497,10 @@ static void lineStart(struct Ami* a) {
 static void eventCount(struct Ami* a, uint16_t h) {
 	const struct AmiChips* const c = &a->m.chips;
 	int const n = h == TOD_LINE;
+	bool const sixty = chipsSixty(a);
 	if (!n) {
-		bool const half = c->longField != a->ntsc;
-		if (c->v != (a->ntsc && c->longField ? 6 : 5) || h != (half ? TOD_HALF : TOD_WHOLE)) {
+		bool const half = c->longField != sixty;
+		if (c->v != (sixty && c->longField ? 6 : 5) || h != (half ? TOD_HALF : TOD_WHOLE)) {
 			return;
 		}
 	}
@@ -1412,10 +1514,10 @@ static void eventCount(struct Ami* a, uint16_t h) {
 // the rest of the DMA, this sees the beam two clocks sooner
 static void windowLines(struct AmiChips* c) {
 	uint32_t const v = lineAhead(c);
-	if (v == (uint32_t) (c->windowStart >> 8)) {
+	if (v == (uint32_t) (c->windowStart >> 8 | (c->windowHigh & 7) << 8)) {
 		c->windowOpen = 1;
 	}
-	if (!v || v == (uint32_t) ((c->windowStop >> 8) | (~c->windowStop >> 7 & 0x100))) {
+	if (!v || v == (uint32_t) (c->windowStop >> 8 | (c->windowHigh & 0x700))) {
 		c->windowOpen = 0;
 	}
 }
@@ -1540,7 +1642,7 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	struct AmiChips* const c = &a->m.chips;
 	switch (reg) {
 	case 0x002: return (uint16_t) ((c->dmacon & 0x7FF) | c->blit.busy << 14 | c->blit.zero << 13);
-	case 0x004: return (uint16_t) (c->longField << 15 | (a->ntsc ? 0x1000 : 0) | beamRead(c) >> 16);
+	case 0x004: return (uint16_t) (c->longField << 15 | (a->ntsc ? 0x1000 : 0) | (ecs(a) ? 0x2000 : 0) | beamRead(c) >> 16);
 	case 0x006: return (uint16_t) beamRead(c);
 	case 0x00A: return portCount(a, 0);
 	case 0x00C: return portCount(a, 1);
@@ -1568,6 +1670,11 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	}
 	case 0x01C: return c->intena;
 	case 0x01E: return c->intreq;
+	case 0x07C:   // (the ECS's Denise only has the low half; the high one is what's on the bus)
+		if (ecs(a)) {
+			return (uint16_t) ((a->m.busDma ? a->m.bus & 0xFF00 : 0xFF00) | 0xFC);
+		}
+		break;
 	}
 	// One that's only for writing is written, with the word left on the chip bus: many programs start a copper list by
 	// reading its strobe. The 68000 reads that word when DMA left it, and nothing when it was its own
@@ -1588,6 +1695,15 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 				c->color[n] = data & 0xFFF;
 				paletteSet(a, n);
 			}
+		} else if (reg == 0x1DC && ecs(a)) {
+			// (Only the number of lines, from this field on. Its programmable timings aren't done)
+			denise(a);
+			c->beamcon = data;
+			c->fieldLines = (uint8_t) ((chipsSixty(a) ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
+		} else if (reg == 0x1E4 && ecs(a)) {
+			deniseLate(a, reg, data);
+			c->windowHigh = data;
+			windowLines(c);
 		}
 		return;
 	}
@@ -1637,7 +1753,7 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	case 0x02A:
 		denise(a);
 		c->longField = data >> 15;
-		c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);   // this field's too
+		c->fieldLines = (uint8_t) ((chipsSixty(a) ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);   // this field's too
 		c->v = (uint16_t) ((c->v & 0xFF) | (data & 1) << 8);
 		break;
 	case 0x02E: c->copDanger = data >> 1 & 1; break;
@@ -1649,7 +1765,14 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	case 0x042: b->con1 = data; break;
 	case 0x044: b->firstMask = data; break;
 	case 0x046: b->lastMask = data; break;
-	case 0x058: blitStart(c, data); break;
+	case 0x058: blitStart(c, data & 63 ? data & 63 : 64, data >> 6 ? data >> 6 : 1024); break;
+	case 0x05A: b->con0 = ecs(a) ? (uint16_t) ((b->con0 & 0xFF00) | (data & 0xFF)) : b->con0; break;
+	case 0x05C: b->lines = data & 0x7FFF; break;
+	case 0x05E:
+		if (ecs(a)) {
+			blitStart(c, data & 0x7FF ? data & 0x7FF : 0x800, b->lines ? b->lines : 0x8000);
+		}
+		break;
 	case 0x060: b->modulo[2] = (int16_t) (data & 0xFFFE); break;
 	case 0x062: b->modulo[1] = (int16_t) (data & 0xFFFE); break;
 	case 0x064: b->modulo[0] = (int16_t) (data & 0xFFFE); break;
@@ -1662,16 +1785,36 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	case 0x084: case 0x086: setHalf(&c->copStart[1], reg, data); break;
 	case 0x088: copperJump(c, 0); break;
 	case 0x08A: copperJump(c, 1); break;
-	case 0x08E: deniseLate(a, reg, data); c->windowStart = data; windowLines(c); break;
-	case 0x090: deniseLate(a, reg, data); c->windowStop = data; windowLines(c); break;
+	case 0x08E: case 0x090:
+		deniseLate(a, reg, data);
+		// (Each edge goes back to what it is without the ECS's register, and leaves the other: vAmigaTS's diwswitch1)
+		if (reg == 0x08E) {
+			c->windowStart = data;
+			c->windowHigh &= 0x700;
+		} else {
+			c->windowStop = data;
+			c->windowHigh = (uint16_t) ((c->windowHigh & 7) | (~data >> 7 & 0x100));
+		}
+		windowLines(c);
+		break;
 	case 0x092: c->fetchStart = data & 0xFC; break;
 	case 0x094: c->fetchStop = data & 0xFC; break;
 	case 0x096: soundChange(a); c->dmacon = setClear(c->dmacon, data, 0x7FF); break;
-	case 0x098: case 0x102: case 0x104: deniseLate(a, reg, data); break;
+	case 0x098: case 0x102: deniseLate(a, reg, data); break;
+	case 0x104: deniseLate(a, reg, ecs(a) ? data : data & 0x7F); break;
 	case 0x09A: c->intena = setClear(c->intena, data, 0x7FFF); levels(a, slot); break;
 	case 0x09C: c->intreq = setClear(c->intreq, data, 0x3FFF); levels(a, slot); break;
 	case 0x09E: c->adkcon = setClear(c->adkcon, data, 0x7FFF); break;
-	case 0x100: deniseLate(a, reg, data); c->con0 = data; break;
+	case 0x100:
+		data &= ecs(a) ? 0xFFFF : 0xFF0E;   // (super-high resolution and what turns on con3 are the ECS's)
+		deniseLate(a, reg, data);
+		c->con0 = data;
+		break;
+	case 0x106:
+		if (ecs(a)) {
+			deniseLate(a, reg, data);
+		}
+		break;
 	case 0x108: c->planeModulo[0] = (int16_t) (data & 0xFFFE); break;
 	case 0x10A: c->planeModulo[1] = (int16_t) (data & 0xFFFE); break;
 	}
@@ -1760,8 +1903,10 @@ void chipsPower(struct Ami* a) {
 	struct AmiChips* const c = &a->m.chips;
 	memset(c, 0, sizeof(*c));
 	deniseStart(a);
+	c->beamcon = a->ntsc ? 0 : 0x20;
+	c->windowHigh = c->windowCloses = 0x100;
 	c->longField = 1;
-	c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256);
+	c->fieldLines = (uint8_t) ((chipsSixty(a) ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256);
 	c->diskAt.random = 1;
 	c->diskSync = 0x4489;
 	c->writeCell = 7;
@@ -1781,7 +1926,7 @@ void chipsLoaded(struct Ami* a) {
 	c->h %= AMI_LINE_CLOCKS;
 	c->v &= 511;
 	c->longField &= 1;
-	c->fieldLines = (uint8_t) ((a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
+	c->fieldLines = (uint8_t) ((chipsSixty(a) ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
 	c->fetchAt &= 7;
 	c->copState = c->copState > COP_JUMP2 ? COP_OFF : c->copState;
 	// (The chips are up to a wait for the bus away from the 68000, and the CIAs a line behind)

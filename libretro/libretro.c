@@ -58,6 +58,10 @@ static const struct KeysName keyNames[] = {
 #define SWITCH_VALUES { { "enabled", "On" }, { "disabled", "Off" }, { NULL, NULL } }
 
 static struct retro_core_option_v2_definition optionDefinitions[] = {
+	{ "arq_ami_model", "Machine", NULL,
+		"The Amiga 500 runs most floppy games. The 500+ and the 600 have more of their memory where the chips reach it, "
+		"and a newer Kickstart that some older games don't start with. Applies when a game is loaded.",
+		NULL, "system", { { "a500", "Amiga 500" }, { "a500plus", "Amiga 500+" }, { "a600", "Amiga 600" }, { NULL, NULL } }, "a500" },
 	{ "arq_ami_region", "Region", NULL,
 		"PAL: 50 frames a second, as most Amigas and their games are. NTSC: 60. Applies on Restart.",
 		NULL, "system", { { "pal", "PAL (50 Hz)" }, { "ntsc", "NTSC (60 Hz)" }, { NULL, NULL } }, "pal" },
@@ -66,8 +70,8 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"games won't start with more than one. Applies on Restart.",
 		NULL, "system", { { "1", "1" }, { "2", "2" }, { "3", "3" }, { "4", "4" }, { NULL, NULL } }, "1" },
 	{ "arq_ami_expansion", "Memory Expansion", NULL,
-		"The 512 KB most A500s had added, which later games need. Some early games only start without it. Applies on "
-		"Restart.",
+		"The 512 KB most A500s had added, which later games need. Some early games only start without it. The other "
+		"machines go without. Applies on Restart.",
 		NULL, "system", SWITCH_VALUES, "enabled" },
 	{ "arq_ami_port1", "Amiga Port 1", NULL,
 		"What's in the mouse's port. Auto: the mouse, until controller 2 is used as a joystick there. Controller 1 "
@@ -106,7 +110,8 @@ static int drives(void) {
 	return value && value[0] >= '1' && value[0] <= '4' ? value[0] - '0' : 1;
 }
 
-static unsigned pictureHeight(void) { return ami.ntsc ? 2 * 240 : AMI_HEIGHT; }
+static bool sixty, toldNtsc;   // as the frontend was last told: the lines, and the clock
+static unsigned pictureHeight(void) { return sixty ? 2 * 240 : AMI_HEIGHT; }
 
 // --- Input
 
@@ -351,13 +356,24 @@ void retro_get_system_av_info(struct retro_system_av_info* info) {
 	info->geometry.base_height = pictureHeight();
 	info->geometry.max_height = AMI_HEIGHT;
 	// A high-resolution dot is 14.1876 MHz (14.31818 in NTSC); square ones are 14.75 and 12.2727
-	double const dot = ami.ntsc ? 12.2727 / 14.31818 : 14.75 / 14.18758;
+	double const dot = sixty ? 12.2727 / 14.31818 : 14.75 / 14.18758;
 	info->geometry.aspect_ratio = (float) (AMI_WIDTH * dot / pictureHeight());
 	info->timing.fps = amiFps(&ami);
 	info->timing.sample_rate = AMI_SOUND_HZ;
 }
 
-unsigned retro_get_region(void) { return ami.ntsc ? RETRO_REGION_NTSC : RETRO_REGION_PAL; }
+unsigned retro_get_region(void) { return sixty ? RETRO_REGION_NTSC : RETRO_REGION_PAL; }
+
+// A program can change the ECS's between 50 and 60 Hz
+static void tellSpeed(void) {
+	if (sixty != chipsSixty(&ami) || toldNtsc != ami.ntsc) {
+		sixty = chipsSixty(&ami);
+		toldNtsc = ami.ntsc;
+		struct retro_system_av_info info;
+		retro_get_system_av_info(&info);
+		environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info);
+	}
+}
 
 void retro_run(void) {
 	input_poll_cb();
@@ -367,6 +383,7 @@ void retro_run(void) {
 	}
 	readInput();
 	amiRunFrame(&ami);
+	tellSpeed();
 	bool turning = false;
 	for (int i = 0; i < ami.drives; i++) {
 		turning |= ami.m.chips.drive[i].motor;
@@ -390,6 +407,22 @@ static bool useRom(const char* path, uint32_t crc) {
 		logger(RETRO_LOG_INFO, "arqAMI: Kickstart %s\n", path);
 	}
 	return good;
+}
+
+// What each machine's first choice is usually called, for the message when none is there
+static const char* const romNames[AMI_MODELS] = {
+	[AMI_A500] = "Kickstart 1.3 (kick34005.A500)",
+	[AMI_A500PLUS] = "Kickstart 2.04 (kick37175.A500)",
+	[AMI_A600] = "Kickstart 2.05 (kick37350.A600)",
+};
+
+static void chooseModel(void) {
+	ami.model = AMI_A500;
+	for (int i = 0; i < AMI_MODELS; i++) {
+		if (amiModels[i].ready && optionIs(environ_cb, "arq_ami_model", amiModels[i].key)) {
+			ami.model = (enum AmiModel) i;
+		}
+	}
 }
 
 static bool findRom(void) {
@@ -482,12 +515,12 @@ bool retro_load_game(const struct retro_game_info* game) {
 		return false;
 	}
 	optionsRefresh(environ_cb);
-	ami.model = AMI_A500;
+	chooseModel();
 	ami.ntsc = optionIs(environ_cb, "arq_ami_region", "ntsc");
 	ami.drives = drives();
 	ami.unexpanded = optionIs(environ_cb, "arq_ami_expansion", "disabled");
 	if (!findRom()) {
-		arqLoadError(environ_cb, logger, "arqAMI", "the %s's Kickstart 1.3 (kick34005.A500) isn't in the system folder", amiModels[ami.model].name);
+		arqLoadError(environ_cb, logger, "arqAMI", "the %s's %s isn't in the system folder", amiModels[ami.model].name, romNames[ami.model]);
 		return false;
 	}
 	if (game) {
@@ -505,6 +538,8 @@ bool retro_load_game(const struct retro_game_info* game) {
 		}
 	}
 	amiPower(&ami);
+	sixty = chipsSixty(&ami);
+	toldNtsc = ami.ntsc;
 	loaded = true;
 	readOptions();
 	bool yes = true;
@@ -523,18 +558,12 @@ void retro_unload_game(void) {
 }
 
 void retro_reset(void) {
-	bool const ntsc = optionIs(environ_cb, "arq_ami_region", "ntsc");
-	bool const changed = ntsc != ami.ntsc;
-	ami.ntsc = ntsc;
+	ami.ntsc = optionIs(environ_cb, "arq_ami_region", "ntsc");
 	ami.drives = drives();
 	ami.unexpanded = optionIs(environ_cb, "arq_ami_expansion", "disabled");
 	disksDrives((unsigned) ami.drives - 1);
 	amiPower(&ami);
-	if (changed) {
-		struct retro_system_av_info info;
-		retro_get_system_av_info(&info);
-		environ_cb(RETRO_ENVIRONMENT_SET_SYSTEM_AV_INFO, &info);
-	}
+	tellSpeed();
 }
 
 size_t retro_serialize_size(void) { return loaded ? amiStateSize(&ami) + OSK_STATE_SIZE + disksStateSize() : 0; }

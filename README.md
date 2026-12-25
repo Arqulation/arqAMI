@@ -1,13 +1,14 @@
 # arqAMI
 
 An emulator of the Commodore Amiga, for ARM and x86 handhelds and desktops: a libretro core and a standalone
-app. One core for every Amiga, with the machine as a setting. It's at its start and doesn't run games yet
-(`docs/ROADMAP.md`).
+app. One core for every Amiga, with the machine as a setting. The Amiga 500, 500+ and 600 run games from
+floppy disks; the others are to come (`docs/ROADMAP.md`).
 
 ## System ROMs
 
 It needs the machine's Kickstart in the system folder. The file is known by its contents, so its name
-doesn't matter; `kick34005.A500` is the usual one for the Amiga 500's Kickstart 1.3.
+doesn't matter; `kick34005.A500` is the usual one for the Amiga 500's Kickstart 1.3, `kick37175.A500`
+for the 500+'s 2.04 and `kick37350.A600` for the 600's 2.05.
 
 ## Building
 

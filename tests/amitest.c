@@ -447,7 +447,7 @@ static void collisions(void) {
 	for (int two = 0; two < 2; two++) {
 		copperList(list, 12);
 		const uint16_t set[][2] = { { 0x08E, 0x2C81 }, { 0x090, 0x2CC1 }, { 0x092, 0x38 }, { 0x094, 0xD0 }, { 0x100, (uint16_t) (0x2000 | two << 10) },
-			{ 0x098, 0x00C0 | 2 }, { 0x096, 0x8280 } };
+			{ 0x098, 0x00C0 | 2 }, { 0x0E0, 4 }, { 0x0E4, 4 }, { 0x096, 0x8380 } };   // (empty planes, for there's none without)
 		for (unsigned i = 0; i < sizeof(set) / sizeof(*set); i++) {
 			amiWrite(&ami, 0xDFF000 + set[i][0], set[i][1], 1, 1);
 		}
@@ -479,6 +479,87 @@ static void serial(void) {
 	check("and then has one", amiRead(&ami, 0xDFF01E, 1, 1) & 1, 1);
 	ami.m.clock += 2 * 200;
 	check("the last is shorter", amiRead(&ami, 0xDFF018, 1, 1) & 0x3000, 0x3000);
+}
+
+// What the ECS adds, on an A500+, and that an A500 doesn't have it
+static void ecs(void) {
+	for (int plus = 0; plus < 2; plus++) {
+		ami.model = plus ? AMI_A500PLUS : AMI_A500;
+		amiPower(&ami);
+		frames(1);
+		check("Agnus's number", amiRead(&ami, 0xDFF004, 1, 1) & 0x7F00, plus ? 0x2000 : 0);
+		check("Denise's", (amiRead(&ami, 0xDFF07C, 1, 1) & 0xFF) == 0xFC, plus);
+		amiWrite(&ami, 0x100000, 0x1234, 1, 1);
+		amiWrite(&ami, 0x080000, 0x4321, 1, 1);
+		check("a megabyte of chip memory", amiRead(&ami, 0, 1, 1), plus ? 0x1234 : 0x4321);
+
+		amiWrite(&ami, 0xDFF096, 0x8240, 1, 1);
+		amiWrite(&ami, 0xDFF040, 0x01F0, 1, 1);
+		amiWrite(&ami, 0xDFF05A, 0x00FF, 1, 1);   // the low half: all ones
+		amiWrite(&ami, 0xDFF042, 0, 1, 1);
+		amiWrite(&ami, 0xDFF054, 1, 1, 1);
+		amiWrite(&ami, 0xDFF056, 0, 1, 1);
+		amiWrite(&ami, 0xDFF066, 0, 1, 1);
+		amiWrite(&ami, 0xDFF074, 0x5555, 1, 1);
+		amiWrite(&ami, 0x10000, 0, 1, 1);
+		amiWrite(&ami, 0x10000 + 2 * 99, 0, 1, 1);
+		amiWrite(&ami, 0x10000 + 2 * 100, 0, 1, 1);
+		amiWrite(&ami, 0xDFF05C, 1, 1, 1);
+		amiWrite(&ami, 0xDFF05E, 100, 1, 1);      // a line of 100 words
+		frames(1);
+		check("a wide blit's end", amiRead(&ami, 0x10000 + 2 * 99, 1, 1), plus ? 0xFFFF : 0);
+		check("and no further", amiRead(&ami, 0x10000 + 2 * 100, 1, 1), 0);
+
+		static const uint16_t list[] = { 0x4001, 0xFFFE, 0x0032, 0x0007, 0x0180, 0x0300, 0x0100, 0x0240 };
+		copperList(list, 8);
+		amiWrite(&ami, 0xDFF096, 0x8280, 1, 1);
+		amiWrite(&ami, 0xDFF180, 0, 1, 1);
+		amiWrite(&ami, 0xDFF02E, 2, 1, 1);        // the copper's danger bit
+		frames(2);
+		check("the copper at the serial port", ami.m.chips.serper, plus ? 7 : 0);
+		check("a colour's high bits", ami.picture[AMI_WIDTH * 300 + 50], 0);
+		check("and low bits, in super-high resolution", ami.picture[AMI_WIDTH * 300 + 51], plus ? 0xFF0000 : 0);
+
+		amiWrite(&ami, 0xDC0180, 0x0123, 1, 1);
+		check("no registers at the clock's place", ami.m.chips.color[0] != 0x0123, 1);
+		amiWrite(&ami, 0xD70180, 0x0123, 1, 1);
+		check("but beside it", ami.m.chips.color[0], 0x0123);
+		check("the ROM at $E00000", amiRead(&ami, 0xE00002, 1, 1), amiRead(&ami, 0xF80002, 1, 1));
+		static const uint16_t border[] = { 0x4001, 0xFFFE, 0x0180, 0x0F00 };
+		copperList(border, 4);
+		amiWrite(&ami, 0xDFF096, 0x8280, 1, 1);
+		amiWrite(&ami, 0xDFF100, 0x0201, 1, 1);
+		amiWrite(&ami, 0xDFF106, 0x0020, 1, 1);
+		frames(2);
+		check("a black border", ami.picture[AMI_WIDTH * 300 + 50], plus ? 0 : 0xFF0000);
+
+		amiWrite(&ami, 0xDFF08E, 0x2C81, 1, 1);
+		amiWrite(&ami, 0xDFF090, 0x40C1, 1, 1);
+		check("a window's end, line 320", ami.m.chips.windowHigh, 0x100);
+		amiWrite(&ami, 0xDFF1E4, 0x2000, 1, 1);   // line 64
+		check("and line 64", ami.m.chips.windowHigh, plus ? 0x2000 : 0x100);
+		amiWrite(&ami, 0xDFF1E4, 0x0121, 1, 1);
+		frames(1);
+		check("its left edge in the right half", ami.m.chips.windowOpens, plus ? 0x181 : 0x81);
+		check("and its right edge in the left", ami.m.chips.windowCloses, plus ? 0xC1 : 0x1C1);
+		amiWrite(&ami, 0xDFF090, 0x40C1, 1, 1);
+		frames(1);
+		check("one edge doesn't put the other back", ami.m.chips.windowOpens, plus ? 0x181 : 0x81);
+	}
+	ami.model = AMI_A500PLUS;
+	amiPower(&ami);
+	frames(1);
+	check("50 Hz's fields", ami.m.chips.fieldLines, AMI_LINES_PAL - 256);
+	amiWrite(&ami, 0xDFF1DC, 0, 1, 1);
+	uint64_t const from = ami.m.frameEnd;
+	frames(2);
+	uint64_t const between = ami.m.frameEnd;
+	frames(1);
+	check("60 Hz's", (long long) (ami.m.frameEnd - between), 2 * 227 * AMI_LINES_NTSC);
+	check("from the field it's asked for in", (long long) (between - from), 2 * 2 * 227 * AMI_LINES_NTSC);
+	ami.model = AMI_A500;
+	amiPower(&ami);
+	frames(1);
 }
 
 static void eventCounts(void) {
@@ -578,6 +659,7 @@ int main(void) {
 	collisions();
 	looks();
 	serial();
+	ecs();
 	eventCounts();
 	motorLine();
 	ami.unexpanded = true;

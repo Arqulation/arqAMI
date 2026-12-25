@@ -35,6 +35,7 @@ struct AmiBlitter {
 	uint16_t data[3], con0, con1, firstMask, lastMask;
 	uint16_t oldA, oldB, holdB;
 	uint16_t width, height, x, y;    // in words and lines, and where it is
+	uint16_t lines;                  // ECS: the height for the next one
 	uint16_t result;                 // the word on its way out
 	uint32_t resultAt;
 	uint8_t busy, zero, hasResult, step, wait, fillCarry, dot, ending, starved;
@@ -61,11 +62,13 @@ struct AmiChips {
 	uint16_t v, h;                   // the beam: the colour clock that's next
 	uint8_t longField, fieldLines;
 	uint16_t dmacon, intena, intreq, adkcon;
+	uint16_t beamcon;                // ECS: how many lines a field has
 
 	// Agnus: bitplanes and the copper
 	uint32_t planePointer[6];
 	int16_t planeModulo[2];
 	uint16_t windowStart, windowStop, fetchStart, fetchStop;
+	uint16_t windowHigh;             // ECS: the window's high bits, or those it has without them
 	uint8_t windowOpen, fetching, fetchLast, fetchAt;
 	uint32_t copStart[2], copPointer;
 	uint16_t copWord[2];
@@ -76,8 +79,8 @@ struct AmiChips {
 	// too: con0 and the window above, and the sprites' pos and ctl, are its
 	struct AmiLate { uint16_t reg, data, left; } late[4];   // the oldest first; left: like planesTrip
 	uint8_t lates;
-	uint16_t con0, mode, con1, con2, planes[6], shift[6];   // mode: Denise's con0
-	uint8_t windowOpens, windowCloses;
+	uint16_t con0, mode, con1, con2, con3, planes[6], shift[6];   // mode: Denise's con0
+	uint16_t windowOpens, windowCloses;
 	uint8_t planesNew;               // a bit for the odd ones and one for the even, until they're loaded
 	uint16_t planesOnWay[6], planesHeld[6];   // all of them as the first plane's was fetched, and as they got to Denise
 	uint8_t planesTrip;              // the colour clocks until they get there, and one
@@ -117,6 +120,7 @@ struct AmiChips {
 
 struct Ami;
 void chipsPower(struct Ami* ami);
+bool chipsSixty(const struct Ami* ami);              // whether its fields are 60 Hz's now
 void chipsReset(struct Ami* ami);                    // the 68000's RESET, or the keyboard's
 void chipsRun(struct Ami* ami, uint64_t clock);      // up to a colour clock
 // Runs on until the CPU has a slot on the chip bus, which is used up; from a colour clock on

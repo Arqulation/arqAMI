@@ -5,6 +5,7 @@
 // Headless runner: amirun <kickstart> <disk.adf, or - for none> <frames> [picture.ppm]
 // Runs the A500 for a number of frames and prints a line: the CRC-32s of the last picture, of every picture
 // and of the memory, and the 68000's PC. In the environment:
+//   MODEL=key   the machine, by amiModels' keys
 //   NTSC=1      a 60 Hz machine
 //   BARE=1      without the memory expansion
 //   FRAMES=1    a line a frame: its number, its picture's CRC-32 and the PC
@@ -107,6 +108,9 @@ int main(int argc, char** argv) {
 		free(data);
 	}
 	ami.ntsc = getenv("NTSC") != NULL;
+	for (int i = 0; i < AMI_MODELS; i++) {
+		ami.model = getenv("MODEL") && !strcmp(getenv("MODEL"), amiModels[i].key) ? (enum AmiModel) i : ami.model;
+	}
 	ami.unexpanded = getenv("BARE") != NULL;
 	bool const eachFrame = getenv("FRAMES") != NULL, states = getenv("STATES") != NULL, unhashed = getenv("NOHASH") != NULL;
 	amiPower(&ami);

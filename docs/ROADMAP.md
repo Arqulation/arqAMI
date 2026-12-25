@@ -37,7 +37,11 @@ every game of its kind starts and answers input.
 
 ## 2. The A500+, A600 and A1200
 
-- [ ] ECS: Super Agnus and Super Denise, super-high resolution, programmable timings
+- [x] The A500+ and A600 to their insert-disk screens (Kickstart 2.04, 2.05 and 3.1), and games on them
+- [x] ECS: Agnus's megabyte, big blits and the copper's reach; Denise's super-high resolution, window and border
+- [x] ECS: switching between 50 and 60 Hz
+- [ ] ECS: programmable timings
+- [ ] The A500+'s battery clock
 - [ ] AGA: 8 bitplanes, 256 colours of 24 bits, HAM8, wide fetches, 64-dot sprites
 - [ ] The 68EC020 (new in Arqulators): its instructions, cache and bus sizing. A recompiler only if measuring on
       the slowest handheld says it's needed

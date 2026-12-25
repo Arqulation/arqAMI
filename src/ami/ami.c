@@ -10,17 +10,17 @@
 #include <string.h>
 
 const struct AmiModelInfo amiModels[AMI_MODELS] = {
-	[AMI_A500] = { "a500", "Amiga 500", 0x80000, 0x80000, { 0xC4F0F55F, 0xA6CE1636 }, true },
-	[AMI_A500PLUS] = { "a500plus", "Amiga 500+", 0x100000, 0, { 0xC3BDB240 }, false },
-	[AMI_A600] = { "a600", "Amiga 600", 0x100000, 0, { 0xFC24AE0D, 0x43B0DF7B }, false },
-	[AMI_A1200] = { "a1200", "Amiga 1200", 0x200000, 0, { 0x1483A091, 0x6C9B07D2 }, false },
-	[AMI_CDTV] = { "cdtv", "Amiga CDTV", 0x100000, 0, { 0xC4F0F55F }, false },
-	[AMI_CD32] = { "cd32", "Amiga CD32", 0x200000, 0, { 0x1E62D4A5 }, false },
+	[AMI_A500] = { "a500", "Amiga 500", AMI_OCS, 0x80000, 0x80000, { 0xC4F0F55F, 0xA6CE1636 }, true },
+	[AMI_A500PLUS] = { "a500plus", "Amiga 500+", AMI_ECS, 0x100000, 0, { 0xC3BDB240 }, true },
+	[AMI_A600] = { "a600", "Amiga 600", AMI_ECS, 0x100000, 0, { 0xFC24AE0D, 0x43B0DF7B }, true },
+	[AMI_A1200] = { "a1200", "Amiga 1200", AMI_AGA, 0x200000, 0, { 0x1483A091, 0x6C9B07D2 }, false },
+	[AMI_CDTV] = { "cdtv", "Amiga CDTV", AMI_ECS, 0x100000, 0, { 0xC4F0F55F }, false },
+	[AMI_CD32] = { "cd32", "Amiga CD32", AMI_AGA, 0x200000, 0, { 0x1E62D4A5 }, false },
 };
 
 double amiClockHz(const struct Ami* a) { return a->ntsc ? 7159090.0 : 7093790.0; }
 
-static uint32_t frameClocks(const struct Ami* a) { return 2 * AMI_LINE_CLOCKS * (a->ntsc ? AMI_LINES_NTSC : AMI_LINES_PAL); }
+static uint32_t frameClocks(const struct Ami* a) { return 2 * AMI_LINE_CLOCKS * (chipsSixty(a) ? AMI_LINES_NTSC : AMI_LINES_PAL); }
 
 double amiFps(const struct Ami* a) { return amiClockHz(a) / frameClocks(a); }
 
@@ -84,8 +84,19 @@ static uint16_t chipBus(struct Ami* a, uint16_t data) {
 	return a->m.bus = data;
 }
 
+// The chips' registers, over and over where there's no slow memory, but for a gap where a battery clock has its place
+// (vAmigaTS's custC, custD and customD2, on an A500 and an A500+). With Gayle they're only at the end, as the same tests
+// have it on an A1200; the A600's isn't known to be the same
+static bool chipsAt(const struct Ami* a, uint32_t address) {
+	if (a->model == AMI_A600 || a->model == AMI_A1200) {
+		return address >> 16 == 0xDF;
+	}
+	return address >= 0xC00000 && address < 0xE00000 && !(address >= 0xD80000 && address < 0xDE0000);
+}
+
 uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
-	if (address >= 0xF80000 || (address < 0x200000 && overlay(a))) {
+	// (The ROM is at $E00000 too: vAmigaTS's kickmirror1)
+	if (address >= 0xF80000 || (address >= 0xE00000 && address < 0xE80000) || (address < 0x200000 && overlay(a))) {
 		const uint8_t* const p = a->rom + (address & (AMI_ROM_SIZE - 1));
 		return (uint16_t) (p[0] << 8 | p[1]);
 	}
@@ -106,7 +117,7 @@ uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
 		}
 		return data;
 	}
-	if (address >= 0xC00000 && address < 0xE00000) {
+	if (chipsAt(a, address)) {
 		waitChips(a);
 		uint32_t const reg = address & 0x1FE;
 		uint16_t const data = chipsRead(a, reg);
@@ -138,7 +149,7 @@ void amiWrite(struct Ami* a, uint32_t address, uint16_t data, bool upper, bool l
 		if (!(address & 0x2000) && upper) {
 			ciasWrite(a, 1, address >> 8 & 15, (uint8_t) (data >> 8));
 		}
-	} else if (address >= 0xC00000 && address < 0xE00000) {
+	} else if (chipsAt(a, address)) {
 		waitChips(a);
 		chipBus(a, data);
 		chipsWrite(a, address & 0x1FE, data);
@@ -173,7 +184,7 @@ void amiRunFrame(struct Ami* a) {
 
 // --- Save states: "arqAMI", a version and the model; the machine, the CPU and the memory it has
 
-enum { STATE_VERSION = 14, STATE_HEAD = 16 };
+enum { STATE_VERSION = 15, STATE_HEAD = 16 };
 
 size_t amiStateSize(const struct Ami* a) {
 	return STATE_HEAD + sizeof(a->m) + amiCpuStateSize() + amiModels[a->model].chipSize + amiModels[a->model].slowSize;
