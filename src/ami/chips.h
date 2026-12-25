@@ -31,6 +31,20 @@ struct AmiSprite {
 	uint8_t armed, left, on, attached;
 };
 
+// AGA's Denise, Lisa: what is wider there. The first word of a fetch is in the top bits
+struct AmiLisa {
+	uint64_t planes[8], onWay[8], held[8], shift[8];
+	uint32_t color[256];             // of 24 bits
+	uint32_t last;                   // hold-and-modify's
+	uint16_t con4, clxcon2, fmode;   // fmode is Agnus's (Alice's) too
+	uint16_t bank, reads;            // con3 and con2 as the colours have them, at once
+	struct AmiWide {
+		uint64_t dataA, dataB, shiftA, shiftB;
+		uint16_t left;               // of its picture, in quarters of a low-resolution dot
+		uint8_t fine;                // the quarters its place has besides
+	} sprite[8];
+};
+
 struct AmiBlitter {
 	uint32_t pointer[4];             // A, B, C, D
 	int16_t modulo[4];
@@ -67,7 +81,7 @@ struct AmiChips {
 	uint16_t beamcon;                // ECS: how many lines a field has
 
 	// Agnus: bitplanes and the copper
-	uint32_t planePointer[6];
+	uint32_t planePointer[8];
 	int16_t planeModulo[2];
 	uint16_t windowStart, windowStop, fetchStart, fetchStop;
 	uint16_t windowHigh;             // ECS: the window's high bits, or those it has without them
@@ -79,7 +93,7 @@ struct AmiChips {
 
 	// Denise, whose registers have what was written a little later, all but the colours. Agnus listens to some of them
 	// too: con0 and the window above, and the sprites' pos and ctl, are its
-	struct AmiLate { uint16_t reg, data, left; } late[4];   // the oldest first; left: like planesTrip
+	struct AmiLate { uint64_t data; uint16_t reg, left; } late[4];   // the oldest first; left: like planesTrip
 	uint8_t lates;
 	uint16_t con0, mode, con1, con2, con3, planes[6], shift[6];   // mode: Denise's con0
 	uint16_t windowOpens, windowCloses;
@@ -91,6 +105,8 @@ struct AmiChips {
 	uint16_t color[32], held;        // held: hold-and-modify's last colour
 	uint16_t clxcon, clxdat;
 	struct AmiSprite sprite[8];
+	struct AmiLisa lisa;
+	uint8_t windowFine[2];           // the quarters of a dot the window's edges have on AGA
 	uint16_t mouse[2];
 
 	// Paula

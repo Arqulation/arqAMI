@@ -103,12 +103,25 @@ bool amiLoadState(struct Ami* ami, const void* in, size_t size);
 
 // The 68000 (cpu.c)
 void amiCpuPower(struct Ami* ami);
-void amiCpuReset(void);
+void amiCpuReset(void);          // (these are the machine's, a 68000 or a 68EC020)
 void amiCpuRun(void);             // until m.frameEnd
 uint32_t amiCpuPc(void);
 size_t amiCpuStateSize(void);
 void amiCpuStateSave(uint8_t* out);
 void amiCpuStateLoad(const uint8_t* in);
+void ami20Power(struct Ami* ami);   // the 68EC020's
+void ami20Reset(void);
+void ami20Run(void);
+uint32_t ami20Pc(void);
+size_t ami20StateSize(void);
+void ami20StateSave(uint8_t* out);
+void ami20StateLoad(const uint8_t* in);
+
+// For the 68EC020: the longword at an address of the chips' memory or the ROM (NULL when it's something else, or to be
+// written and can't be), the wait for the chips' bus, and whether the ROM is over the memory at 0
+uint8_t* amiWide(struct Ami* ami, uint32_t address, bool read);
+void amiWaitChips(struct Ami* ami);
+bool amiOverlaid(const struct Ami* ami);
 // Its bus (ami.c): address below 0x1000000 and even
 uint16_t amiRead(struct Ami* ami, uint32_t address, bool upper, bool lower);
 void amiWrite(struct Ami* ami, uint32_t address, uint16_t data, bool upper, bool lower);

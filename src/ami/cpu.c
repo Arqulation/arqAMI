@@ -2,7 +2,7 @@
  *
  * SPDX-License-Identifier: GPL-2.0-or-later */
 
-// The A500's 68000: Arqulators' core on the Amiga's bus. Each access runs through amiRead or amiWrite, where a
+// The CPU: the 68EC020's is in cpu20.c. Here is the A500's 68000, Arqulators' core on the Amiga's bus. Each access runs through amiRead or amiWrite, where a
 // CPU that has to wait for the chip bus will run the other chips forward until it's given a slot.
 #define M68K_FAULTS
 #include "m68k.h"
@@ -47,7 +47,13 @@ static inline void looks(unsigned clocks) {
 #define M68K_SPLIT
 #include "m68k.inc"
 
+static bool is20(void) { return machine && (machine->model == AMI_A1200 || machine->model == AMI_CD32); }
+
 void amiCpuReset(void) {
+	if (is20()) {
+		ami20Reset();
+		return;
+	}
 	cpu.r.s = 1;
 	cpu.r.t = 0;
 	cpu.r.i = 7;
@@ -63,6 +69,10 @@ void amiCpuReset(void) {
 
 void amiCpuPower(struct Ami* ami) {
 	machine = ami;
+	if (is20()) {
+		ami20Power(ami);
+		return;
+	}
 	memset(&cpu, 0, sizeof(cpu));
 	m68kPower();
 	amiCpuReset();
@@ -84,6 +94,10 @@ static void traced(void) {
 }
 
 void amiCpuRun(void) {
+	if (is20()) {
+		ami20Run();
+		return;
+	}
 	// An address error longjmps back here, its exception due before the next instruction.
 	setjmp(faultJump);
 	while (machine->m.clock < machine->m.frameEnd) {
@@ -106,11 +120,21 @@ void amiCpuRun(void) {
 	}
 }
 
-uint32_t amiCpuPc(void) { return cpu.r.pc; }
-size_t amiCpuStateSize(void) { return sizeof(cpu.r); }
-void amiCpuStateSave(uint8_t* out) { memcpy(out, &cpu.r, sizeof(cpu.r)); }
+uint32_t amiCpuPc(void) { return is20() ? ami20Pc() : cpu.r.pc; }
+size_t amiCpuStateSize(void) { return is20() ? ami20StateSize() : sizeof(cpu.r); }
+void amiCpuStateSave(uint8_t* out) {
+	if (is20()) {
+		ami20StateSave(out);
+		return;
+	}
+	memcpy(out, &cpu.r, sizeof(cpu.r));
+}
 
 void amiCpuStateLoad(const uint8_t* in) {
+	if (is20()) {
+		ami20StateLoad(in);
+		return;
+	}
 	memcpy(&cpu.r, in, sizeof(cpu.r));
 	m68kLoaded();
 }

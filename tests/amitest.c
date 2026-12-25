@@ -596,6 +596,67 @@ static void ecs(void) {
 	frames(1);
 }
 
+// AGA: the A1200's chips. The fetches' words are vAmigaTS's fmode01 to 11o, by its photos of one
+static void aga(void) {
+	ami.model = AMI_A1200;
+	amiPower(&ami);
+	frames(1);
+	check("Lisa's number", amiRead(&ami, 0xDFF07C, 1, 1) & 0xFF, 0xF8);
+	static const uint16_t set[][2] = { { 0x08E, 0x2C81 }, { 0x090, 0x2CC1 }, { 0x092, 0x38 }, { 0x094, 0xD0 }, { 0x108, 0 }, { 0x10A, 0 }, { 0x102, 0 } };
+	// (Each is a line's last: 40 bytes from its start, less the fetch's own)
+	static const struct { uint16_t mode, from; uint64_t want; } fetches[] = {
+		{ 0, 2, UINT64_C(0x1111000000000000) }, { 1, 0, UINT64_C(0x3333444400000000) }, { 1, 2, UINT64_C(0x4444444400000000) },
+		{ 2, 0, UINT64_C(0x3333333300000000) }, { 3, 0, UINT64_C(0x1111222233334444) }, { 3, 2, UINT64_C(0x2222222244444444) },
+		{ 3, 4, UINT64_C(0x3333444433334444) }, { 3, 6, UINT64_C(0x4444444444444444) },
+	};
+	for (unsigned i = 0; i < sizeof(fetches) / sizeof(*fetches); i++) {
+		uint16_t const list[] = { 0x00E0, 2, 0x00E2, fetches[i].from };
+		copperList(list, 4);
+		for (uint32_t n = 0; n < 0x8000; n += 2) {
+			amiWrite(&ami, 0x20000 + n, (n >> 1 & 3) * 0x1111 + 0x1111, 1, 1);
+		}
+		for (unsigned n = 0; n < sizeof(set) / sizeof(*set); n++) {
+			amiWrite(&ami, 0xDFF000 + set[n][0], set[n][1], 1, 1);
+		}
+		amiWrite(&ami, 0xDFF1FC, fetches[i].mode, 1, 1);
+		amiWrite(&ami, 0xDFF100, 0x1200, 1, 1);
+		amiWrite(&ami, 0xDFF096, 0x8380, 1, 1);
+		frames(2);
+		char what[48];
+		snprintf(what, sizeof(what), "a fetch, FMODE %d from %d", fetches[i].mode, fetches[i].from);
+		check(what, (long long) ami.m.chips.lisa.planes[0], (long long) fetches[i].want);
+	}
+	// Colours: bank 2's fourth, first all of it and then the low halves
+	amiWrite(&ami, 0xDFF106, 0x4000, 1, 1);
+	amiWrite(&ami, 0xDFF186, 0x0123, 1, 1);
+	check("a colour's high halves are its low ones too", ami.m.chips.lisa.color[67], 0x112233);
+	amiWrite(&ami, 0xDFF106, 0x4200, 1, 1);
+	amiWrite(&ami, 0xDFF186, 0x0456, 1, 1);
+	check("until those are written", ami.m.chips.lisa.color[67], 0x142536);
+	amiWrite(&ami, 0xDFF104, 0x0100, 1, 1);
+	check("a colour read, its low halves", amiRead(&ami, 0xDFF186, 1, 1), 0x456);
+	amiWrite(&ami, 0xDFF106, 0x4000, 1, 1);
+	check("and its high ones", amiRead(&ami, 0xDFF186, 1, 1), 0x123);
+	amiWrite(&ami, 0xDFF186, 0x0FFF, 1, 1);
+	amiWrite(&ami, 0xDFF104, 0, 1, 1);
+	check("and not written meanwhile", ami.m.chips.lisa.color[67], 0x142536);
+	// The mask on the colours' numbers: in the window, not in the border
+	static const uint16_t masked[] = { 0x0106, 0, 0x0180, 0x0F00, 0x0184, 0x000F, 0x010C, 0x0211, 0x0100, 0x1200, 0x00E0, 3, 0x00E2, 0 };
+	copperList(masked, 14);
+	for (unsigned n = 0; n < sizeof(set) / sizeof(*set); n++) {
+		amiWrite(&ami, 0xDFF000 + set[n][0], set[n][1], 1, 1);
+	}
+	amiWrite(&ami, 0xDFF096, 0x8380, 1, 1);
+	frames(2);
+	const uint32_t* const line = ami.picture + (0x90 - 25) * 2 * AMI_WIDTH;
+	check("the border without BPLCON4's mask", line[4], 0xFF0000);
+	check("and the window with it", line[AMI_WIDTH / 2], 0x0000FF);
+	amiWrite(&ami, 0xDFF096, 0x0380, 1, 1);
+	ami.model = AMI_A500;
+	amiPower(&ami);
+	frames(1);
+}
+
 // The battery clock: a register every four bytes, on the low half of the bus
 static int battery(int n) { return amiRead(&ami, 0xDC0000 + 4 * (uint32_t) n, 0, 1) & 15; }
 static void batteryClock(void) {
@@ -727,6 +788,7 @@ int main(void) {
 	spriteControl();
 	serial();
 	ecs();
+	aga();
 	batteryClock();
 	eventCounts();
 	motorLine();

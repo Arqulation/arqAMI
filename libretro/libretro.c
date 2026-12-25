@@ -61,8 +61,9 @@ static const struct KeysName keyNames[] = {
 static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_ami_model", "Machine", NULL,
 		"The Amiga 500 runs most floppy games. The 500+ and the 600 have more of their memory where the chips reach it, "
-		"and a newer Kickstart that some older games don't start with. Applies when a game is loaded.",
-		NULL, "system", { { "a500", "Amiga 500" }, { "a500plus", "Amiga 500+" }, { "a600", "Amiga 600" }, { NULL, NULL } }, "a500" },
+		"and a newer Kickstart that some older games don't start with. The 1200 is for games marked AGA or A1200. "
+		"Applies when a game is loaded.",
+		NULL, "system", { { "a500", "Amiga 500" }, { "a500plus", "Amiga 500+" }, { "a600", "Amiga 600" }, { "a1200", "Amiga 1200" }, { NULL, NULL } }, "a500" },
 	{ "arq_ami_region", "Region", NULL,
 		"PAL: 50 frames a second, as most Amigas and their games are. NTSC: 60. Applies on Restart.",
 		NULL, "system", { { "pal", "PAL (50 Hz)" }, { "ntsc", "NTSC (60 Hz)" }, { NULL, NULL } }, "pal" },
@@ -415,6 +416,7 @@ static const char* const romNames[AMI_MODELS] = {
 	[AMI_A500] = "Kickstart 1.3 (kick34005.A500)",
 	[AMI_A500PLUS] = "Kickstart 2.04 (kick37175.A500)",
 	[AMI_A600] = "Kickstart 2.05 (kick37350.A600)",
+	[AMI_A1200] = "Kickstart 3.1 (kick40068.A1200)",
 };
 
 static void chooseModel(void) {

@@ -23,6 +23,7 @@ enum { FIRST_CLOCK = 0x35, WRAP_CLOCK = 14, COUNT_CLOCK = 2 };   // the picture'
 static bool dma(const struct AmiChips* c, unsigned which) { return (c->dmacon & (DMA_ALL | which)) == (DMA_ALL | which); }
 
 static bool ecs(const struct Ami* a) { return amiModels[a->model].chipSet >= AMI_ECS; }
+static bool aga(const struct Ami* a) { return amiModels[a->model].chipSet == AMI_AGA; }
 // Whether a field has 60 Hz's lines: as the machine was sold, or as the ECS's BEAMCON0 has it
 bool chipsSixty(const struct Ami* a) { return ecs(a) ? !(a->m.chips.beamcon & 0x20) : a->ntsc; }
 
@@ -870,9 +871,316 @@ static void plain(struct Ami* a, unsigned dots, uint32_t* out) {
 
 static uint32_t sooner(uint32_t most, uint32_t x, uint32_t event) { return event > x && event - x < most ? event - x : most; }
 
+// --- AGA's Denise, Lisa: a dot is four quarters, the pixels of super-high resolution
+
+// How many words a fetch has, by FMODE's two bits for bitplanes or for sprites
+static unsigned fetchWords(unsigned bits) { return (bits & 1) + (bits >> 1 & 1) + (bits & 3 ? (bits & 3) == 3 ? 2 : 1 : 1); }
+
+static unsigned planeCount(uint16_t mode) { return mode & 0x10 ? mode & 0x7000 ? 0 : 8 : mode >> 12 & 7; }
+
+struct LisaSprite { unsigned those, color, front; };
+static struct LisaSprite lisaSprites(struct AmiChips* c, uint32_t at, unsigned pixel) {
+	unsigned sprites = 0, color = 0, front = 8;
+	uint16_t const con4 = c->lisa.con4;
+	bool const twice = c->lisa.fmode & 0x8000;   // (doubled lines: the top bit of its place isn't looked at)
+	for (int n = 7; n >= 0; n--) {
+		struct AmiSprite* const s = &c->sprite[n];
+		struct AmiWide* const w = &c->lisa.sprite[n];
+		if (s->armed && !((at ^ (s->dot * 4u + w->fine)) & (twice ? 0x3FF : 0x7FF))) {
+			w->shiftA = w->dataA, w->shiftB = w->dataB;
+			w->left = (uint16_t) (16 * fetchWords(c->lisa.fmode >> 2) * pixel);
+		}
+		if (!w->left) {
+			continue;
+		}
+		unsigned const bits = (unsigned) (w->shiftA >> 63 | (w->shiftB >> 63) << 1);
+		w->left--;
+		if (!(w->left % pixel)) {
+			w->shiftA <<= 1, w->shiftB <<= 1;
+		}
+		if (!bits) {
+			continue;
+		}
+		sprites |= 1u << n;
+		unsigned const odd = con4 << 4 & 0xF0, even = con4 & 0xF0, pair = (unsigned) n >> 1;
+		if (n & 1 && s->attached) {
+			color = odd | bits << 2;
+		} else if (!(n & 1) && c->sprite[n + 1].attached) {
+			color = (front == pair && sprites >> (n + 1) & 1 ? color : odd) | bits;
+		} else {
+			color = (n & 1 ? odd : even) | pair * 4 | bits;
+		}
+		front = pair;
+	}
+	return (struct LisaSprite) { sprites, color, front };
+}
+
+static void lisaCollide(struct AmiChips* c, unsigned planes, unsigned sprites) {
+	unsigned const value = (c->clxcon & 0x3F) | (c->lisa.clxcon2 & 3u) << 6, on = (c->clxcon >> 6 & 0x3F) | (c->lisa.clxcon2 & 0xC0u);
+	unsigned const wrong = (planes ^ value) & on;
+	bool const even = !(wrong & 0xAA), odd = !(wrong & 0x55) && (even || c->mode & 0x400);
+	unsigned pairs = 0;
+	for (int i = 0; i < 4; i++) {
+		pairs |= (sprites >> (2 * i) & 1 || (sprites >> (2 * i + 1) & 1 && c->clxcon >> (12 + i) & 1)) ? 1u << i : 0;
+	}
+	c->clxdat |= (uint16_t) ((odd && even) | (odd ? pairs << 1 : 0) | (even ? pairs << 5 : 0));
+	for (int i = 0, bit = 9; i < 4; i++) {
+		for (int j = i + 1; j < 4; j++, bit++) {
+			c->clxdat |= (uint16_t) ((pairs >> i & pairs >> j & 1) << bit);
+		}
+	}
+}
+
+// The colour of a pixel of the bitplanes, and whether a sprite with a place in front is before it
+static uint32_t lisaColor(struct AmiChips* c, unsigned planes, unsigned count, bool fresh, unsigned front, bool* behind) {
+	struct AmiLisa* const l = &c->lisa;
+	unsigned const mask = l->con4 >> 8;
+	*behind = !planes || front < (c->con2 >> 3 & 7u);
+	if (c->mode & 0x400) {
+		static const uint8_t offsets[8] = { 0, 2, 4, 8, 16, 32, 64, 128 };
+		unsigned one = 0, two = 0;
+		for (int i = 0; i < 4; i++) {
+			one |= (planes >> (2 * i) & 1) << i;
+			two |= (planes >> (2 * i + 1) & 1) << i;
+		}
+		*behind = !(one && front >= (c->con2 & 7u)) && !(two && front >= (c->con2 >> 3 & 7u));
+		return l->color[(two && (c->con2 & 0x40 || !one) ? two + offsets[c->con3 >> 10 & 7] : one) ^ mask];
+	}
+	if (c->mode & 0x800 && count == 8) {
+		unsigned const v = planes & 0xFC;
+		if (fresh) {
+			switch (planes & 3) {
+			case 0: l->last = l->color[(planes >> 2) ^ mask]; break;
+			case 1: l->last = (l->last & 0xFFFF03) | v; break;
+			case 2: l->last = (l->last & 0x03FFFF) | v << 16; break;
+			default: l->last = (l->last & 0xFF03FF) | v << 8;
+			}
+		}
+		return l->last;
+	}
+	if (c->mode & 0x800 && count == 6) {
+		unsigned const v = (planes & 15) * 0x11;
+		if (fresh) {
+			switch (planes >> 4) {
+			case 0: l->last = l->color[(planes & 15) ^ mask]; break;
+			case 1: l->last = (l->last & 0xFFFF00) | v; break;
+			case 2: l->last = (l->last & 0x00FFFF) | v << 16; break;
+			default: l->last = (l->last & 0xFF00FF) | v << 8;
+			}
+		}
+		return l->last;
+	}
+	if (count == 6 && halfBrite(c)) {
+		uint32_t const color = l->color[(planes & 31) ^ mask];
+		return planes & 32 ? color >> 1 & 0x7F7F7F : color;
+	}
+	return l->color[planes ^ mask];
+}
+
+// What stays the same through a run of dots, places in quarters
+struct LisaRun {
+	unsigned step, count, some, late, one, two, pixel;   // step: how many quarters a pixel lasts
+	uint32_t open, close;
+	bool black, anywhere;
+};
+
+// A pixel's quarter, whatever happens at it
+static uint32_t lisaQuarter(struct AmiChips* c, const struct LisaRun* r, uint32_t at) {
+	struct AmiLisa* const l = &c->lisa;
+	c->windowOn = at == r->open ? 1 : at == r->close ? 0 : c->windowOn;
+	unsigned const phase = at - 4;
+	if (c->planesNew & 1 && !((phase ^ r->one) & r->late)) {
+		for (int p = 0; p < 8; p += 2) {
+			l->shift[p] = l->held[p];
+		}
+		c->planesNew &= 2;
+	}
+	if (c->planesNew & 2 && !((phase ^ r->two) & r->late)) {
+		for (int p = 1; p < 8; p += 2) {
+			l->shift[p] = l->held[p];
+		}
+		c->planesNew &= 1;
+	}
+	unsigned planes = 0;
+	for (unsigned p = 0; p < 8; p++) {
+		planes |= (unsigned) (l->shift[p] >> 63) << p;
+	}
+	// (Each half of the planes moves on by its own delay)
+	if (!((phase - r->one + 1) % r->step)) {
+		for (int p = 0; p < 8; p += 2) {
+			l->shift[p] <<= 1;
+		}
+	}
+	if (!((phase - r->two + 1) % r->step)) {
+		for (int p = 1; p < 8; p += 2) {
+			l->shift[p] <<= 1;
+		}
+	}
+	struct LisaSprite const s = lisaSprites(c, at, r->pixel);
+	bool const inside = c->windowOn && c->planesSeen;
+	planes &= c->windowOn ? r->some : 0;
+	bool behind;
+	uint32_t color = lisaColor(c, planes, r->count, !((phase - r->one) % r->step), s.front, &behind);
+	// (The border doesn't have con4's mask: vAmigaTS's bplam1 and 5)
+	color = inside ? color : r->black ? 0 : l->color[0];
+	if (s.those && (inside ? behind : r->anywhere)) {
+		color = l->color[s.color];
+	}
+	if (inside) {
+		lisaCollide(c, planes, s.those);
+	}
+	return color;
+}
+
+// How many quarters from this one nothing happens in but the bitplanes' shifting, up to a number; 0 when something does
+static uint32_t lisaQuiet(const struct AmiChips* c, const struct LisaRun* r, uint32_t at, uint32_t most) {
+	uint32_t n = most, next;
+	next = r->open - at;
+	n = next < n ? next : n;
+	next = r->close - at;
+	n = next < n ? next : n;
+	if (c->planesNew & 1) {
+		next = (r->one - (at - 4)) & r->late;
+		n = next < n ? next : n;
+	}
+	if (c->planesNew & 2) {
+		next = (r->two - (at - 4)) & r->late;
+		n = next < n ? next : n;
+	}
+	uint32_t const around = c->lisa.fmode & 0x8000 ? 0x3FF : 0x7FF;
+	for (int i = 0; i < 8; i++) {
+		if (c->lisa.sprite[i].left) {
+			return 0;
+		}
+		if (c->sprite[i].armed) {
+			next = (c->sprite[i].dot * 4u + c->lisa.sprite[i].fine - at) & around;
+			n = next < n ? next : n;
+		}
+	}
+	return n;
+}
+
+// The even or the odd planes' part of each quarter's number
+static void lisaShift(struct AmiLisa* l, int first, unsigned gone, unsigned step, uint32_t n, uint8_t* to) {
+	uint8_t pixels[80];
+	unsigned const here = step - gone % step, shifts = n < here ? 0 : 1 + (n - here) / step;
+	for (unsigned b = 0; b * 8 <= shifts; b++) {
+		uint64_t v = 0;
+		for (int p = first; p < 8 && b < 8; p += 2) {
+			v |= spread[l->shift[p] >> (56 - 8 * b) & 0xFF] << p;
+		}
+		memcpy(pixels + 8 * b, &v, 8);
+	}
+	for (int p = first; p < 8; p += 2) {
+		l->shift[p] = shifts < 64 ? l->shift[p] << shifts : 0;
+	}
+	unsigned left = here;
+	for (uint32_t i = 0, k = 0; i < n; i++) {
+		to[i] |= pixels[k];
+		if (!--left) {
+			left = step, k++;
+		}
+	}
+}
+
+static void lisaFill(uint32_t* to, uint32_t n, uint32_t color) {
+	for (uint32_t i = 0; i < n; i++) {
+		to[i] = color;
+	}
+}
+
+// Quarters in a row with no sprites, and the window as it is
+static void lisaQuarters(struct AmiChips* c, const struct LisaRun* r, uint32_t at, uint32_t n, uint32_t* to) {
+	struct AmiLisa* const l = &c->lisa;
+	bool const inside = c->windowOn && c->planesSeen, holds = c->mode & 0x800 && !(c->mode & 0x400) && (r->count == 6 || r->count == 8);
+	uint64_t any = 0;
+	for (int p = 0; p < 8; p++) {
+		any |= l->shift[p];
+	}
+	unsigned const gone = at - 4 - r->one;
+	uint8_t numbers[64];
+	bool behind;
+	if (any && (inside || holds)) {
+		memset(numbers, 0, n);
+		lisaShift(l, 0, gone, r->step, n, numbers);
+		lisaShift(l, 1, at - 4 - r->two, r->step, n, numbers);
+	} else {
+		if (any) {
+			unsigned const one = (gone % r->step + n) / r->step, two = ((at - 4 - r->two) % r->step + n) / r->step;
+			for (int p = 0; p < 8; p++) {
+				unsigned const shifts = p & 1 ? two : one;
+				l->shift[p] = shifts < 64 ? l->shift[p] << shifts : 0;
+			}
+		}
+		// (Held colours come from colour 0 again with every pixel of no planes)
+		bool const fresh = !holds || (0u - gone) % r->step < n;
+		uint32_t const before = l->last, color = lisaColor(c, 0, r->count, fresh, 8, &behind);
+		uint32_t const from = holds && fresh ? (0u - gone) % r->step : 0;
+		lisaFill(to, from, inside ? before : r->black ? 0 : l->color[0]);
+		lisaFill(to + from, n - from, inside ? color : r->black ? 0 : l->color[0]);
+		if (inside) {
+			lisaCollide(c, 0, 0);
+		}
+		return;
+	}
+	unsigned const some = c->windowOn ? r->some : 0;
+	uint32_t color = 0;
+	unsigned last = 256;
+	for (uint32_t i = 0; i < n; i++) {
+		unsigned const v = numbers[i] & some;
+		if (holds) {
+			color = lisaColor(c, v, r->count, !((gone + i) % r->step), 8, &behind);
+		} else if (v != last) {
+			color = lisaColor(c, v, r->count, true, 8, &behind);
+		}
+		if (v != last && inside && !(c->clxdat & 1)) {
+			lisaCollide(c, v, 0);
+		}
+		last = v;
+		to[i] = color;
+	}
+	if (!inside) {
+		lisaFill(to, n, r->black ? 0 : l->color[0]);
+	}
+}
+
+static void lisaDots(struct AmiChips* c, uint32_t x, uint32_t n, uint32_t* out) {
+	unsigned const step = c->mode & 0x40 ? 1 : c->mode & 0x8000 ? 2 : 4, count = planeCount(c->mode), kind = c->con3 >> 6 & 3;
+	bool const extra = c->mode & 1;
+	struct LisaRun const r = {
+		.step = step, .count = count, .some = (1u << count) - 1, .late = 16 * fetchWords(c->lisa.fmode) * step - 1,
+		.one = (c->con1 & 15u) << 2 | (c->con1 >> 8 & 3) | (c->con1 >> 10 & 3u) << 6,
+		.two = (c->con1 >> 4 & 15u) << 2 | (c->con1 >> 12 & 3) | (c->con1 >> 14 & 3u) << 6,
+		.pixel = kind == 3 ? 1 : kind == 2 || (!kind && step == 1) ? 2 : 4,
+		.open = c->windowOpens * 4u + c->windowFine[0], .close = c->windowCloses * 4u + c->windowFine[1],
+		.black = extra && c->con3 & 0x20, .anywhere = extra && c->con3 & 2,
+	};
+	uint32_t colors[64];
+	for (uint32_t at = x * 4, end = (x + n) * 4; at < end; ) {
+		uint32_t const from = at, to = end - at < 64 ? end : at + 64;
+		while (at < to) {
+			uint32_t const quiet = lisaQuiet(c, &r, at, to - at);
+			if (quiet) {
+				lisaQuarters(c, &r, at, quiet, colors + (at - from));
+				at += quiet;
+			} else {
+				colors[at - from] = lisaQuarter(c, &r, at);
+				at++;
+			}
+		}
+		for (uint32_t i = 0; out && i < to - from; i += 2) {
+			*out++ = superColor(colors[i], colors[i + 1]);
+		}
+	}
+}
+
 // Dots in a row, from Denise's count x, with nothing written to it meanwhile
 static void dots(struct Ami* a, uint32_t x, uint32_t n, uint32_t* out) {
 	struct AmiChips* const c = &a->m.chips;
+	if (aga(a)) {
+		lisaDots(c, x, n, out);
+		return;
+	}
 	uint32_t const open = c->windowOpens, close = c->windowCloses;
 	unsigned const late = wordDots(c->mode);
 	while (n) {
@@ -923,7 +1231,8 @@ static void dots(struct Ami* a, uint32_t x, uint32_t n, uint32_t* out) {
 // screen (vAmigaTS's diwtim1 and copbpl1, beside its waitmask1)
 enum { LATE = 3 };
 
-static void deniseWrite(struct AmiChips* c, uint32_t reg, uint16_t data) {
+static void deniseWrite(struct AmiChips* c, uint32_t reg, uint64_t wide) {
+	uint16_t const data = (uint16_t) wide;
 	if (reg >= 0x140 && reg < 0x180) {
 		struct AmiSprite* const s = &c->sprite[(reg - 0x140) >> 3 & 7];
 		switch (reg >> 1 & 3) {
@@ -932,20 +1241,31 @@ static void deniseWrite(struct AmiChips* c, uint32_t reg, uint16_t data) {
 		case 2: s->dataA = data; s->armed = 1; break;
 		default: s->dataB = data;
 		}
+		struct AmiWide* const w = &c->lisa.sprite[s - c->sprite];
+		switch (reg >> 1 & 3) {
+		case 1: w->fine = data >> 3 & 3; break;
+		case 2: w->dataA = wide; break;
+		case 3: w->dataB = wide; break;
+		}
 		return;
 	}
 	switch (reg) {
 	case 0x08E:
 		c->windowOpens = data & 0xFF;
+		c->windowFine[0] = 0;
 		break;
 	case 0x090:
 		c->windowCloses = (data & 0xFF) | 0x100;
+		c->windowFine[1] = 0;
 		break;
 	case 0x1E4:
 		c->windowOpens = (uint16_t) ((c->windowOpens & 0xFF) | (data & 0x20) << 3);
 		c->windowCloses = (uint16_t) ((c->windowCloses & 0xFF) | (data & 0x2000) >> 5);
+		c->windowFine[0] = data >> 3 & 3, c->windowFine[1] = data >> 11 & 3;
 		break;
 	case 0x106: c->con3 = data; break;
+	case 0x10C: c->lisa.con4 = data; break;
+	case 0x10E: c->lisa.clxcon2 = data; break;
 	case 0x098: c->clxcon = data; break;
 	case 0x100: c->mode = data; break;
 	case 0x102: c->con1 = data; break;
@@ -957,6 +1277,7 @@ static void planesArrive(struct AmiChips* c) {
 	if (c->planesTrip == 1) {
 		c->planesTrip = 0;
 		memcpy(c->planesHeld, c->planesOnWay, sizeof(c->planesHeld));
+		memcpy(c->lisa.held, c->lisa.onWay, sizeof(c->lisa.held));
 		c->planesNew = 3, c->planesSeen = 1;
 	}
 }
@@ -994,7 +1315,9 @@ static void denise(struct Ami* a) {
 			c->held = c->color[0];   // (the window stays as it is: with its stop never reached, it's open on the next line)
 			for (int i = 0; i < 8; i++) {
 				c->sprite[i].left = 0;
+				c->lisa.sprite[i].left = 0;
 			}
+			c->lisa.last = c->lisa.color[0];
 		}
 		uint32_t* line = NULL;
 		if (wrapped || h >= FIRST_CLOCK) {
@@ -1017,11 +1340,11 @@ static void denise(struct Ami* a) {
 }
 
 
-static void deniseLate(struct Ami* a, uint32_t reg, uint16_t data) {
+static void deniseLate(struct Ami* a, uint32_t reg, uint64_t data) {
 	struct AmiChips* const c = &a->m.chips;
 	denise(a);
 	if (c->lates < 4) {   // (there's a write a clock at most, so never more than three)
-		c->late[c->lates++] = (struct AmiLate) { (uint16_t) reg, data, LATE };
+		c->late[c->lates++] = (struct AmiLate) { data, (uint16_t) reg, LATE };
 	}
 }
 
@@ -1040,14 +1363,38 @@ static void planesFetched(struct Ami* a) {
 	denise(a);
 	planesArrive(c);   // (in super-high resolution there are some every two clocks)
 	memcpy(c->planesOnWay, c->planes, sizeof(c->planesOnWay));
+	memcpy(c->lisa.onWay, c->lisa.planes, sizeof(c->lisa.onWay));
 	c->planesTrip = LATE;
 }
 
 // fetchLast: this group of eight clocks is the last, or the stop has come and the next one will be
 enum { FETCH_LAST = 1, FETCH_STOP = 2 };
 
+// By vAmigaTS's fmode01 to 11o: 32 bits at an odd word are that word twice, and the second 32 of a page are where the
+// address has a 4, even if the first were there too. A page of 16 bits is one word twice
+static uint32_t fetchLong(struct Ami* a, uint32_t at) {
+	uint16_t const first = fetch(a, at);
+	return (uint32_t) first << 16 | (at & 2 ? first : fetch(a, at + 2));
+}
+static uint64_t fetchWide(struct Ami* a, uint32_t at, unsigned bits) {
+	switch (bits & 3) {
+	case 0: return (uint64_t) fetch(a, at) << 48;
+	case 1: return (uint64_t) fetchLong(a, at) << 32;
+	case 2: return (uint64_t) (fetch(a, at) * 0x10001u) << 32;
+	default: {
+		uint64_t const first = fetchLong(a, at);
+		return first << 32 | fetchLong(a, at | 4);
+	}
+	}
+}
+
 static bool planeSlot(struct Ami* a, uint16_t h) {
 	struct AmiChips* const c = &a->m.chips;
+	// AGA's fetches: a word, two or four at once, and then as much longer until the next. What there is of a unit
+	// past its eight slots is free
+	bool const wide = aga(a);
+	unsigned const words = wide ? fetchWords(c->lisa.fmode) : 1;
+	unsigned const every = words * (c->con0 & 0x40 ? 2 : c->con0 & 0x8000 ? 4 : 8), unit = every > 8 ? every : 8;
 	if (h == 0 || h == 0xE0) {
 		c->fetching = c->fetchLast = 0;
 	}
@@ -1070,9 +1417,34 @@ static bool planeSlot(struct Ami* a, uint16_t h) {
 	static const uint8_t low[8] = { 0, 4, 6, 2, 0, 3, 5, 1 }, high[8] = { 4, 2, 3, 1, 4, 2, 3, 1 },
 		super[8] = { 2, 1, 2, 1, 2, 1, 2, 1 };
 	bool const shres = c->con0 & 0x40, hires = c->con0 & 0x8000 && !shres;
+	if (wide) {
+		static const uint8_t eight[8] = { 8, 4, 6, 2, 7, 3, 5, 1 };
+		unsigned const at = c->fetchAt, slots = every < 8 ? every : 8, count = planeCount(c->con0);
+		unsigned const plane = at >= 8 ? 0 : slots == 8 ? eight[at] : (slots == 4 ? high : super)[at];
+		bool const last = c->fetchLast & FETCH_LAST && at >= unit - every;
+		c->fetchAt = (uint8_t) ((at + 1) % unit);
+		if (!c->fetchAt && c->fetchLast & FETCH_LAST) {
+			c->fetching = 0;
+		}
+		if (!plane || plane > count || count > slots || !dma(c, DMA_PLANES)) {
+			return false;
+		}
+		uint32_t* const p = &c->planePointer[plane - 1];
+		c->lisa.planes[plane - 1] = fetchWide(a, *p, c->lisa.fmode);
+		*p += 2 * words;
+		if (last) {
+			// (FMODE's bit 14: the modulo is by the line, for lines doubled, not by the plane)
+			bool const second = c->lisa.fmode & 0x4000 ? (c->v ^ c->windowStart >> 8) & 1 : !(plane & 1);
+			*p += (uint32_t) (int32_t) c->planeModulo[second];
+		}
+		if (plane == 1) {
+			planesFetched(a);
+		}
+		return true;
+	}
 	unsigned const at = c->fetchAt, plane = (shres ? super : hires ? high : low)[at], count = c->con0 >> 12 & 7;
 	bool const last = c->fetchLast & FETCH_LAST && at >= (shres ? 6u : hires ? 4u : 0u);
-	c->fetchAt = (at + 1) & 7;
+	c->fetchAt = (uint8_t) ((at + 1) % unit);
 	if (!c->fetchAt && c->fetchLast & FETCH_LAST) {
 		c->fetching = 0;
 	}
@@ -1119,7 +1491,8 @@ static void spriteWrite(struct Ami* a, struct AmiSprite* s, unsigned reg, uint16
 		*(reg ? &s->ctl : &s->pos) = data;
 		spriteLines(c, s);
 	}
-	deniseLate(a, 0x140 + (uint32_t) (s - c->sprite) * 8 + reg * 2, data);
+	// (A word written is in all of AGA's wider registers)
+	deniseLate(a, 0x140 + (uint32_t) (s - c->sprite) * 8 + reg * 2, reg < 2 ? data : data * UINT64_C(0x0001000100010001));
 }
 
 static bool spriteSlot(struct Ami* a, uint16_t h) {
@@ -1138,6 +1511,24 @@ static bool spriteSlot(struct Ami* a, uint16_t h) {
 	bool const position = c->v == first || (c->v > first && c->v == stop);
 	if ((!position && !s->on) || !dma(c, DMA_SPRITE)) {
 		return false;
+	}
+	if (aga(a)) {
+		// (With its place's top bit and FMODE's, every line of it is there twice)
+		unsigned const words = fetchWords(c->lisa.fmode >> 2);
+		bool const again = !position && c->lisa.fmode & 0x8000 && s->pos & 0x80 && !((c->v ^ s->pos >> 8) & 1);
+		uint64_t const wide = fetchWide(a, s->pointer, c->lisa.fmode >> 2);
+		s->pointer += 2 * words;
+		if (!position || since != 3) {
+			if (position) {
+				spriteWrite(a, s, second, (uint16_t) (wide >> 48));
+			} else {
+				deniseLate(a, 0x144 + (uint32_t) (s - c->sprite) * 8 + second * 2, wide);
+			}
+		}
+		if (again && second) {
+			s->pointer -= 4 * words;
+		}
+		return true;
 	}
 	uint16_t const data = fetch(a, s->pointer);
 	s->pointer += 2;
@@ -1645,9 +2036,13 @@ void chipsInput(struct Ami* a) {
 
 uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	struct AmiChips* const c = &a->m.chips;
+	if (reg >= 0x180 && reg < 0x1C0 && aga(a) && c->lisa.reads & 0x100) {
+		uint32_t const color = c->lisa.color[(c->lisa.bank >> 13) * 32u + ((reg - 0x180) >> 1)] >> (c->lisa.bank & 0x200 ? 0 : 4);
+		return (uint16_t) ((color >> 8 & 0xF00) | (color >> 4 & 0xF0) | (color & 15));
+	}
 	switch (reg) {
 	case 0x002: return (uint16_t) ((c->dmacon & 0x7FF) | c->blit.busy << 14 | c->blit.zero << 13);
-	case 0x004: return (uint16_t) (c->longField << 15 | (a->ntsc ? 0x1000 : 0) | (ecs(a) ? 0x2000 : 0) | beamRead(c) >> 16);
+	case 0x004: return (uint16_t) (c->longField << 15 | (a->ntsc ? 0x1000 : 0) | (aga(a) ? 0x2200 : ecs(a) ? 0x2000 : 0) | beamRead(c) >> 16);
 	case 0x006: return (uint16_t) beamRead(c);
 	case 0x00A: return portCount(a, 0);
 	case 0x00C: return portCount(a, 1);
@@ -1677,7 +2072,7 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	case 0x01E: return c->intreq;
 	case 0x07C:   // (the ECS's Denise only has the low half; the high one is what's on the bus)
 		if (ecs(a)) {
-			return (uint16_t) ((a->m.busDma ? a->m.bus & 0xFF00 : 0xFF00) | 0xFC);
+			return (uint16_t) ((a->m.busDma ? a->m.bus & 0xFF00 : 0xFF00) | (aga(a) ? 0xF8 : 0xFC));
 		}
 		break;
 	}
@@ -1695,6 +2090,16 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	if (reg >= 0x180) {
 		if (reg < 0x1C0) {
 			unsigned const n = (reg - 0x180) >> 1;
+			if (aga(a) && c->lisa.reads & 0x100) {
+				return;   // (they're for reading then: see chipsRead)
+			}
+			if (aga(a)) {
+				// (A bank of 32 at a time. The high four bits of each of a colour's parts are written to the low ones too)
+				uint32_t* const wide = &c->lisa.color[(c->lisa.bank >> 13) * 32u + n];
+				uint32_t const parts = (uint32_t) (data & 0xF00) << 8 | (uint32_t) (data & 0xF0) << 4 | (data & 15u);
+				denise(a);
+				*wide = c->lisa.bank & 0x200 ? (*wide & 0xF0F0F0) | parts : parts * 0x11;
+			}
 			if (c->color[n] != (data & 0xFFF)) {
 				denise(a);
 				c->color[n] = data & 0xFFF;
@@ -1705,6 +2110,9 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 			denise(a);
 			c->beamcon = data;
 			c->fieldLines = (uint8_t) ((chipsSixty(a) ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
+		} else if (reg == 0x1FC && aga(a)) {
+			denise(a);
+			c->lisa.fmode = data;
 		} else if (reg == 0x1E4 && ecs(a)) {
 			deniseLate(a, reg, data);
 			c->windowHigh = data;
@@ -1724,6 +2132,9 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 		setHalf(&c->sprite[(reg - 0x120) >> 2].pointer, reg, data);
 		return;
 	}
+	if (reg >= 0x110 && aga(a)) {
+		c->lisa.planes[(reg - 0x110) >> 1 & 7] = data * UINT64_C(0x0001000100010001);
+	}
 	if (reg >= 0x110) {
 		if (reg < 0x11C) {
 			c->planes[(reg - 0x110) >> 1] = data;
@@ -1733,7 +2144,7 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 		}
 		return;
 	}
-	if (reg >= 0x0E0 && reg < 0x0F8) {
+	if (reg >= 0x0E0 && reg < (aga(a) ? 0x100u : 0x0F8u)) {
 		setHalf(&c->planePointer[(reg - 0x0E0) >> 2], reg, data);
 		return;
 	}
@@ -1810,7 +2221,10 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	case 0x094: c->fetchStop = data & 0xFC; break;
 	case 0x096: soundChange(a); c->dmacon = setClear(c->dmacon, data, 0x7FF); break;
 	case 0x098: case 0x102: deniseLate(a, reg, data); break;
-	case 0x104: deniseLate(a, reg, ecs(a) ? data : data & 0x7F); break;
+	case 0x104:
+		c->lisa.reads = data;
+		deniseLate(a, reg, ecs(a) ? data : data & 0x7F);
+		break;
 	case 0x09A: c->intena = setClear(c->intena, data, 0x7FFF); levels(a, slot); break;
 	case 0x09C: c->intreq = setClear(c->intreq, data, 0x3FFF); levels(a, slot); break;
 	case 0x09E: c->adkcon = setClear(c->adkcon, data, 0x7FFF); break;
@@ -1821,6 +2235,12 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 		break;
 	case 0x106:
 		if (ecs(a)) {
+			c->lisa.bank = data;
+			deniseLate(a, reg, data);
+		}
+		break;
+	case 0x10C: case 0x10E:
+		if (aga(a)) {
 			deniseLate(a, reg, data);
 		}
 		break;
@@ -1894,6 +2314,9 @@ void chipsReset(struct Ami* a) {
 	c->con0 = c->mode = 0;
 	c->lates = 0;
 	memset(c->late, 0, sizeof(c->late));
+	c->con3 = c->lisa.bank = aga(a) ? 0x0C00 : 0;
+	c->lisa.con4 = 0x0011;
+	c->lisa.clxcon2 = c->lisa.fmode = c->lisa.reads = 0;
 	c->copState = COP_OFF;
 	c->blit.busy = 0;
 	c->diskOn = 0;
@@ -1936,7 +2359,7 @@ void chipsLoaded(struct Ami* a) {
 	c->v &= 511;
 	c->longField &= 1;
 	c->fieldLines = (uint8_t) ((chipsSixty(a) ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
-	c->fetchAt &= 7;
+	c->fetchAt &= aga(a) ? 31 : 7;
 	c->copState = c->copState > COP_JUMP2 ? COP_OFF : c->copState;
 	// (The chips are up to a wait for the bus away from the 68000, and the CIAs a line behind)
 	uint64_t const now = a->m.clock / 2;
@@ -1986,6 +2409,8 @@ void chipsLoaded(struct Ami* a) {
 		c->sprite[i].left = c->sprite[i].left > 16 ? 0 : c->sprite[i].left;
 		c->sprite[i].dot &= 0x1FF;
 		c->sprite[i].attached &= 1;
+		c->lisa.sprite[i].left = c->lisa.sprite[i].left > 256 ? 0 : c->lisa.sprite[i].left;
+		c->lisa.sprite[i].fine &= 3;
 	}
 	c->planesTrip = c->planesTrip > LATE ? 0 : c->planesTrip;
 	c->lates = c->lates > 4 ? 0 : c->lates;

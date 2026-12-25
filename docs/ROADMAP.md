@@ -42,9 +42,10 @@ every game of its kind starts and answers input.
 - [x] ECS: switching between 50 and 60 Hz
 - [ ] ECS: programmable timings
 - [x] The battery clock of the A500+ and of the A500's memory expansion
-- [ ] AGA: 8 bitplanes, 256 colours of 24 bits, HAM8, wide fetches, 64-dot sprites
-- [ ] The 68EC020 (new in Arqulators): its instructions, cache and bus sizing. A recompiler only if measuring on
-      the slowest handheld says it's needed
+- [x] AGA: 8 bitplanes, 256 colours of 24 bits, HAM8, wide fetches, 64-dot sprites, lines doubled, against photos of an A1200
+- [x] The 68EC020 (Arqulators): its instructions, cache and the bus of an A1200. How long its ROM takes is a guess
+- [ ] The A1200 at full speed on the slowest handheld. A recompiler only if measuring there says it's needed
+- [ ] The left edge of a sprite at a line's first bitplane word, which photos of every model have a dot or two sooner
 - [ ] Gayle's IDE port, fast memory, the battery clock
 
 ## 3. Hard-disk games

@@ -13,7 +13,7 @@ const struct AmiModelInfo amiModels[AMI_MODELS] = {
 	[AMI_A500] = { "a500", "Amiga 500", AMI_OCS, 0x80000, 0x80000, { 0xC4F0F55F, 0xA6CE1636 }, true },
 	[AMI_A500PLUS] = { "a500plus", "Amiga 500+", AMI_ECS, 0x100000, 0, { 0xC3BDB240 }, true },
 	[AMI_A600] = { "a600", "Amiga 600", AMI_ECS, 0x100000, 0, { 0xFC24AE0D, 0x43B0DF7B }, true },
-	[AMI_A1200] = { "a1200", "Amiga 1200", AMI_AGA, 0x200000, 0, { 0x1483A091, 0x6C9B07D2 }, false },
+	[AMI_A1200] = { "a1200", "Amiga 1200", AMI_AGA, 0x200000, 0, { 0x1483A091, 0x6C9B07D2 }, true },
 	[AMI_CDTV] = { "cdtv", "Amiga CDTV", AMI_ECS, 0x100000, 0, { 0xC4F0F55F }, false },
 	[AMI_CD32] = { "cd32", "Amiga CD32", AMI_AGA, 0x200000, 0, { 0x1E62D4A5 }, false },
 };
@@ -106,6 +106,16 @@ static void batteryRun(struct Ami* a) {
 	// (Never more than a frame, but in a state that's wrong)
 	msm6242Run(&a->m.battery, passed < 1u << 24 ? (uint32_t) passed : 0, (uint32_t) amiClockHz(a));
 }
+
+uint8_t* amiWide(struct Ami* a, uint32_t address, bool read) {
+	if (address < 0x200000) {
+		return read && overlay(a) ? a->rom + (address & (AMI_ROM_SIZE - 1)) : a->chip + (address & (amiModels[a->model].chipSize - 1));
+	}
+	return read && address >= 0xF80000 ? a->rom + (address & (AMI_ROM_SIZE - 1)) : NULL;
+}
+
+void amiWaitChips(struct Ami* a) { waitChips(a); }
+bool amiOverlaid(const struct Ami* a) { return overlay(a); }
 
 uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
 	// (The ROM is at $E00000 too: vAmigaTS's kickmirror1)
@@ -213,7 +223,7 @@ void amiRunFrame(struct Ami* a) {
 
 // --- Save states: "arqAMI", a version and the model; the machine, the CPU and the memory it has
 
-enum { STATE_VERSION = 16, STATE_HEAD = 16 };
+enum { STATE_VERSION = 17, STATE_HEAD = 16 };
 
 size_t amiStateSize(const struct Ami* a) {
 	return STATE_HEAD + sizeof(a->m) + amiCpuStateSize() + amiModels[a->model].chipSize + amiModels[a->model].slowSize;
@@ -257,7 +267,9 @@ bool amiLoadState(struct Ami* a, const void* in, size_t size) {
 	} else if (a->m.clock - a->m.frameEnd > 1000) {
 		a->m.clock = a->m.frameEnd;
 	}
-	a->m.clock &= ~UINT64_C(1);
+	if (amiModels[a->model].chipSet != AMI_AGA) {
+		a->m.clock &= ~UINT64_C(1);   // (the 68000's, but not the 68EC020's)
+	}
 	chipsLoaded(a);
 	msm6242Loaded(&a->m.battery);
 	p += sizeof(a->m);
