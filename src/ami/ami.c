@@ -288,6 +288,7 @@ void amiRunFrame(struct Ami* a) {
 // --- Save states: "arqAMI", a version and the model; the machine, the CPU and the memory it has
 
 enum { STATE_VERSION = 18, STATE_HEAD = 16 };
+enum { INSTRUCTION_MOST = 1 << 22 };
 
 size_t amiStateSize(const struct Ami* a) {
 	return STATE_HEAD + sizeof(a->m) + amiCpuStateSize() + amiModels[a->model].chipSize + amiModels[a->model].slowSize + a->fastSize +
@@ -336,10 +337,11 @@ bool amiLoadState(struct Ami* a, const void* in, size_t size) {
 	}
 	p += STATE_HEAD;
 	memcpy(&a->m, p, sizeof(a->m));
-	// (A frame ends within an instruction of its last clock, and years of play stay far below this)
+	// (A frame ends within an instruction of its last clock, which a blitter that keeps the bus holds up for all it
+	// does, 1,024 lines of 64 words at most; and years of play stay far below this)
 	if (a->m.clock > UINT64_C(1) << 50 || a->m.frameEnd > a->m.clock) {
 		a->m.clock = a->m.frameEnd = a->m.frameEnd < UINT64_C(1) << 50 ? a->m.frameEnd : 0;
-	} else if (a->m.clock - a->m.frameEnd > 1000) {
+	} else if (a->m.clock - a->m.frameEnd > INSTRUCTION_MOST) {
 		a->m.clock = a->m.frameEnd;
 	}
 	if (amiModels[a->model].chipSet != AMI_AGA) {

@@ -1078,6 +1078,13 @@ int main(void) {
 	}
 	check("and plays on the same, up to its end", (long long) differs, (long long) size);
 	check("a short one doesn't", amiLoadState(&ami, state, size - 1), 0);
+	// (A blitter that keeps the bus holds an instruction up well past the frame's end)
+	amiLoadState(&ami, state, size);
+	uint64_t const late = ami.m.clock = ami.m.frameEnd + 200000;
+	ami.m.chips.clock = late / 2;
+	amiSaveState(&ami, again);
+	check("one from an instruction held up long loads", amiLoadState(&ami, again, size), 1);
+	check("and the time is as it was", (long long) (ami.m.clock - late), 0);
 	uint32_t seed = 1;
 	for (int i = 0; i < 300; i++) {
 		memcpy(again, state, size);
