@@ -481,12 +481,34 @@ static void soundTick(struct Ami* a, int n) {
 	}
 }
 
+// A channel that plays its word over and over until DMA brings the next, both of its bytes the same: as after a sample's
+// end, with a period far shorter than a line. Nothing's heard of its going round
+static bool soundRound(const struct AmiChips* c, int n) {
+	const struct AmiSound* const s = &c->sound[n];
+	return s->state >= SOUND_HIGH && s->request && !s->ended && s->playing == s->data && (s->data >> 8) == (s->data & 0xFF) &&
+		s->out == (int8_t) s->data && !(c->adkcon >> n & 0x11) && dma(c, 1u << n);
+}
+
+static void soundSkip(struct AmiSound* s, uint32_t n) {
+	uint32_t const wait = s->wait ? s->wait : 1, period = soundPeriod(s);
+	if (n < wait) {
+		s->wait = wait - n;
+		return;
+	}
+	n -= wait;
+	s->wait = period - n % period;
+	s->state = n / period & 1 ? s->state : SOUND_HIGH + SOUND_LOW - s->state;
+}
+
 // The colour clocks in which the channels, and the serial port, do nothing but count
 static uint32_t soundQuiet(const struct AmiChips* c) {
 	uint32_t quiet = c->serialLeft ? c->serialLeft - 1u : UINT32_MAX;
 	quiet = c->serialWait || c->serialTold ? 0 : quiet;
 	for (int n = 0; n < 4; n++) {
 		const struct AmiSound* const s = &c->sound[n];
+		if (s->state >= SOUND_HIGH && s->wait < 200 && soundRound(c, n)) {
+			continue;
+		}
 		if (s->state >= SOUND_HIGH) {
 			quiet = s->wait <= 1 ? 0 : s->wait - 1 < quiet ? s->wait - 1 : quiet;
 		} else if (dma(c, 1u << n) ? s->state == SOUND_OFF : s->state) {
@@ -509,7 +531,7 @@ static void soundRun(struct Ami* a, uint64_t until) {
 			if (!quiet) {
 				soundTick(a, i);
 			} else if (c->sound[i].state >= SOUND_HIGH) {
-				c->sound[i].wait -= n;
+				soundSkip(&c->sound[i], n);
 			}
 		}
 		// The serial port sends to nobody: a word goes from its buffer to the shift register once that's empty, and
@@ -935,9 +957,22 @@ static unsigned fetchWords(unsigned bits) { return (bits & 1) + (bits >> 1 & 1) 
 static unsigned planeCount(uint16_t mode) { return mode & 0x10 ? mode & 0x7000 ? 0 : 8 : mode >> 12 & 7; }
 
 struct LisaSprite { unsigned those, color, front; };
+// A sprite's bits over those of the sprites after it
+static inline void lisaOver(const struct AmiChips* c, int n, unsigned bits, struct LisaSprite* s) {
+	unsigned const odd = c->lisa.con4 << 4 & 0xF0, even = c->lisa.con4 & 0xF0, pair = (unsigned) n >> 1;
+	s->those |= 1u << n;
+	if (n & 1 && c->sprite[n].attached) {
+		s->color = odd | bits << 2;
+	} else if (!(n & 1) && c->sprite[n + 1].attached) {
+		s->color = (s->front == pair && s->those >> (n + 1) & 1 ? s->color : odd) | bits;
+	} else {
+		s->color = (n & 1 ? odd : even) | pair * 4 | bits;
+	}
+	s->front = pair;
+}
+
 static struct LisaSprite lisaSprites(struct AmiChips* c, uint32_t at, unsigned pixel, unsigned unit) {
-	unsigned sprites = 0, color = 0, front = 8;
-	uint16_t const con4 = c->lisa.con4;
+	struct LisaSprite all = { 0, 0, 8 };
 	bool const twice = c->lisa.fmode & 0x8000;   // (doubled lines: the top bit of its place isn't looked at)
 	for (int n = 7; n >= 0; n--) {
 		struct AmiSprite* const s = &c->sprite[n];
@@ -957,18 +992,41 @@ static struct LisaSprite lisaSprites(struct AmiChips* c, uint32_t at, unsigned p
 		if (!bits) {
 			continue;
 		}
-		sprites |= 1u << n;
-		unsigned const odd = con4 << 4 & 0xF0, even = con4 & 0xF0, pair = (unsigned) n >> 1;
-		if (n & 1 && s->attached) {
-			color = odd | bits << 2;
-		} else if (!(n & 1) && c->sprite[n + 1].attached) {
-			color = (front == pair && sprites >> (n + 1) & 1 ? color : odd) | bits;
-		} else {
-			color = (n & 1 ? odd : even) | pair * 4 | bits;
-		}
-		front = pair;
+		lisaOver(c, n, bits, &all);
 	}
-	return (struct LisaSprite) { sprites, color, front };
+	return all;
+}
+
+// The same for units in a row, at most 64, in which none starts: whether there's anything of them
+static bool lisaSpriteRow(struct AmiChips* c, unsigned pixel, unsigned unit, uint32_t n, struct LisaSprite* row) {
+	bool any = false;
+	for (int i = 7; i >= 0; i--) {
+		struct AmiWide* const w = &c->lisa.sprite[i];
+		uint32_t const units = w->left / unit < n ? w->left / unit : n;
+		if (!(w->shiftA | w->shiftB)) {
+			w->left = (uint16_t) (w->left - units * unit);
+			continue;
+		}
+		for (uint32_t at = 0; at < units; ) {
+			uint32_t const rest = (w->left % pixel ? w->left % pixel : pixel) / unit, some = rest < units - at ? rest : units - at;
+			unsigned const bits = (unsigned) (w->shiftA >> 63 | (w->shiftB >> 63) << 1);
+			if (bits && !any) {
+				any = true;
+				for (uint32_t k = 0; k < n; k++) {
+					row[k] = (struct LisaSprite) { 0, 0, 8 };
+				}
+			}
+			for (uint32_t k = at; bits && k < at + some; k++) {
+				lisaOver(c, i, bits, &row[k]);
+			}
+			w->left = (uint16_t) (w->left - some * unit);
+			if (some == rest) {
+				w->shiftA <<= 1, w->shiftB <<= 1;
+			}
+			at += some;
+		}
+	}
+	return any;
 }
 
 static void lisaCollide(struct AmiChips* c, unsigned planes, unsigned sprites) {
@@ -1098,8 +1156,7 @@ static uint32_t lisaUnit(struct AmiChips* c, const struct LisaRun* r, uint32_t a
 	return color;
 }
 
-// How many quarters from this one, whose events have been, only the bitplanes' shifting happens in, up to a number; 0
-// with a sprite
+// How many quarters from this one, whose events have been, only shifting happens in, up to a number; 0 as a sprite starts
 static uint32_t lisaQuiet(const struct AmiChips* c, const struct LisaRun* r, uint32_t at, uint32_t most) {
 	uint32_t n = most, next;
 	next = r->open - at;
@@ -1116,8 +1173,8 @@ static uint32_t lisaQuiet(const struct AmiChips* c, const struct LisaRun* r, uin
 	}
 	uint32_t const around = c->lisa.fmode & 0x8000 ? 0x3FF : 0x7FF;
 	for (int i = 0; i < 8; i++) {
-		if (c->lisa.sprite[i].left) {
-			return 0;
+		if (c->lisa.sprite[i].left && n > 64 * r->unit) {
+			n = 64 * r->unit;
 		}
 		if (c->sprite[i].armed) {
 			next = (c->sprite[i].dot * 4u + c->lisa.sprite[i].fine - at) & around;
@@ -1174,8 +1231,9 @@ static bool lisaEmpty(const struct AmiLisa* l) {
 	return !(l->shift[0] | l->shift[1] | l->shift[2] | l->shift[3] | l->shift[4] | l->shift[5] | l->shift[6] | l->shift[7]);
 }
 
-// Units in a row with no sprites, and the window as it is: at most 64, or any number when the planes are empty
-static void lisaUnits(struct AmiChips* c, const struct LisaRun* r, uint32_t at, uint32_t n, uint32_t* to) {
+// Units in a row without their sprites, and the window as it is: at most 64, or any number when the planes are empty.
+// How many units each of the planes' numbers is for; 0 when they're all 0 or it's the border
+static unsigned lisaPlanes(struct AmiChips* c, const struct LisaRun* r, uint32_t at, uint32_t n, uint32_t* to, uint8_t* numbers) {
 	struct AmiLisa* const l = &c->lisa;
 	bool const inside = c->windowOn && c->planesSeen, holds = c->mode & 0x800 && !(c->mode & 0x400) && (r->count == 6 || r->count == 8);
 	unsigned const step = r->step / r->unit, gone = (at - 4 - r->one) / r->unit, gone2 = (at - 4 - r->two) / r->unit;
@@ -1194,7 +1252,7 @@ static void lisaUnits(struct AmiChips* c, const struct LisaRun* r, uint32_t at, 
 		if (inside && !(c->clxdat & 1)) {
 			lisaCollide(c, 0, 0);
 		}
-		return;
+		return 0;
 	}
 	if (!inside && !holds) {
 		unsigned const one = (gone % step + n) / step, two = (gone2 % step + n) / step;
@@ -1203,10 +1261,9 @@ static void lisaUnits(struct AmiChips* c, const struct LisaRun* r, uint32_t at, 
 			l->shift[p] = shifts < 64 ? l->shift[p] << shifts : 0;
 		}
 		lisaFill(to, n, border);
-		return;
+		return 0;
 	}
 	// Whole pixels, as nearly always, or units
-	uint8_t numbers[80];
 	bool const whole = !((gone | gone2 | n) & (step - 1));
 	unsigned const each = whole ? step : 1, count = n / each;
 	if (whole) {
@@ -1237,7 +1294,7 @@ static void lisaUnits(struct AmiChips* c, const struct LisaRun* r, uint32_t at, 
 	}
 	if (!inside) {
 		lisaFill(to, n, border);
-		return;
+		return 0;
 	}
 	if (each == 1) {
 		memcpy(to, colors, n * sizeof(*to));
@@ -1255,6 +1312,41 @@ static void lisaUnits(struct AmiChips* c, const struct LisaRun* r, uint32_t at, 
 			lisaCollide(c, v, 0);
 		}
 		last = v;
+	}
+	return each;
+}
+
+// Which of the planes' numbers a sprite in front of a playfield is behind: lisaColor's rule
+static bool lisaBehind(const struct AmiChips* c, unsigned planes, unsigned front) {
+	if (c->mode & 0x400) {
+		return !(planes & 0x55 && front >= (c->con2 & 7u)) && !(planes & 0xAA && front >= (c->con2 >> 3 & 7u));
+	}
+	return !planes || front < (c->con2 >> 3 & 7u);
+}
+
+static void lisaUnits(struct AmiChips* c, const struct LisaRun* r, uint32_t at, uint32_t n, uint32_t* to) {
+	struct LisaSprite row[64];
+	uint8_t numbers[80];
+	bool any = false;
+	for (int i = 0; i < 8 && !any; i++) {
+		any = c->lisa.sprite[i].left;
+	}
+	any = any && lisaSpriteRow(c, r->pixel, r->unit, n, row);
+	unsigned const each = lisaPlanes(c, r, at, n, to, numbers), some = c->windowOn ? r->some : 0;
+	bool const inside = c->windowOn && c->planesSeen;
+	unsigned last = 0;
+	for (uint32_t i = 0; any && i < n; i++) {
+		if (!row[i].those) {
+			continue;
+		}
+		unsigned const planes = each ? numbers[i / each] & some : 0, now = row[i].those << 8 | planes;
+		if (inside ? lisaBehind(c, planes, row[i].front) : r->anywhere) {
+			to[i] = c->lisa.color[row[i].color];
+		}
+		if (inside && now != last) {
+			lisaCollide(c, planes, row[i].those);
+			last = now;
+		}
 	}
 }
 
