@@ -633,6 +633,188 @@ static void ecs(void) {
 	frames(1);
 }
 
+// --- The CD32: a disc of a data track and one of sound, and a driver as its own is
+
+static bool testSector(void* with, int32_t lba, uint8_t* sector, uint8_t* subcode) {
+	(void) with;
+	for (int i = 0; sector && i < CD_SECTOR; i++) {
+		sector[i] = lba < 1000 ? (uint8_t) (lba + i) : i & 1 ? 0x10 : 0;
+	}
+	if (subcode) {
+		memset(subcode, lba & 0x3F, CD_SUBCODE);
+	}
+	return true;
+}
+
+static void akikoPut(uint32_t reg, uint32_t data, uint32_t mask) { akikoWrite(&ami, reg, data, mask); }
+enum { TALK = 0x40000, SECTORS = 0x50000 };
+static uint8_t cdSent, cdSeen;
+
+static void cdSay(const uint8_t* command, unsigned size) {
+	uint8_t sum = 0xFF;
+	for (unsigned i = 0; i < size; i++) {
+		ami.chip[TALK + 0x200 + cdSent++] = command[i];
+		sum = (uint8_t) (sum - command[i]);
+	}
+	ami.chip[TALK + 0x200 + cdSent++] = sum;
+	akikoPut(0x1C, (uint32_t) cdSent << 16, 0xFF0000);
+}
+
+// The answer, once it's all there: its bytes add up to 255
+static bool cdHear(uint8_t* answer, unsigned size) {
+	uint8_t const to = (uint8_t) (cdSeen + size);
+	for (int i = 0; i < 100 && (int8_t) ((akikoRead(&ami, 0x18) >> 8 & 0xFF) - to) < 0; i++) {
+		amiRunFrame(&ami);
+	}
+	uint8_t sum = 0;
+	for (unsigned i = 0; i < size; i++) {
+		sum = (uint8_t) (sum + (answer[i] = ami.chip[TALK + cdSeen++]));
+	}
+	return sum == 0xFF;
+}
+
+static void eepromLines(int scl, int sda) { akikoPut(0x30, (uint32_t) scl << 31 | (uint32_t) (sda != 0) << 30 | 0x8000 | (sda < 0 ? 0 : 0x4000), 0xFFFFFFFF); }
+static bool eepromSend(uint8_t v) {
+	for (int i = 7; i >= 0; i--) {
+		eepromLines(0, v >> i & 1), eepromLines(1, v >> i & 1), eepromLines(0, v >> i & 1);
+	}
+	eepromLines(0, -1), eepromLines(1, -1);
+	bool const taken = !(akikoRead(&ami, 0x30) >> 30 & 1);
+	eepromLines(0, -1);
+	return taken;
+}
+static uint8_t eepromTake(bool more) {
+	uint8_t v = 0;
+	for (int i = 0; i < 8; i++) {
+		eepromLines(0, -1), eepromLines(1, -1);
+		v = (uint8_t) (v << 1 | (akikoRead(&ami, 0x30) >> 30 & 1));
+	}
+	eepromLines(0, -1), eepromLines(0, !more), eepromLines(1, !more), eepromLines(0, !more);
+	return v;
+}
+static void eepromStart(void) { eepromLines(0, 1), eepromLines(1, 1), eepromLines(1, 0), eepromLines(0, 0); }
+static void eepromStop(void) { eepromLines(0, 0), eepromLines(1, 0), eepromLines(1, 1); }
+
+static void cd32(void) {
+	static struct AmiDisc disc = { .toc = { .first_track = 1, .last_track = 2 }, .read = testSector };
+	disc.toc.tracks[1] = (struct TocTrack) { 1, 4, 0, true };
+	disc.toc.tracks[2] = (struct TocTrack) { 1, 0, 1000, true };
+	disc.toc.tracks[100] = (struct TocTrack) { 1, 0, 1020, true };
+	ami.model = AMI_CD32;
+	amiPower(&ami);
+	amiDisc(&ami, &disc);
+	check("the ROM over the memory at power", amiOverlaid(&ami), 1);
+	amiWrite(&ami, 0xBFE200, 3, 0, 1);
+	amiWrite(&ami, 0xBFE000, 0, 0, 1);
+	amiWrite(&ami, 0xBFE000, 1, 0, 1);
+	check("gone for good, whatever the sound's pin does", amiOverlaid(&ami), 0);
+	check("Akiko's number", akikoRead(&ami, 0), 0xCAFE);
+	// Kickstart's own test
+	for (int i = 0; i < 8; i++) {
+		akikoPut(0x38, 0x55550000, 0xFFFFFFFF);
+	}
+	for (int i = 0; i < 8; i++) {
+		check("bytes to planes", akikoRead(&ami, 0x38), i & 1 ? 0 : 0xCCCCCCCC);
+	}
+	akikoPut(0x38, 0x80000000, 0xFFFFFFFF);
+	for (int i = 1; i < 8; i++) {
+		akikoPut(0x38, i == 7, 0xFFFFFFFF);
+	}
+	check("the first plane has the last dot at its end", akikoRead(&ami, 0x38), 1);
+	for (int i = 1; i < 7; i++) {
+		akikoRead(&ami, 0x38);
+	}
+	check("and the last the first one at its start", akikoRead(&ami, 0x38), 0x80000000);
+	// The saved memory
+	eepromStart();
+	check("the EEPROM is there", eepromSend(0xA4), 1);
+	check("takes a place", eepromSend(0x1F), 1);
+	check("and bytes", eepromSend(0x5A) && eepromSend(0xC3), 1);
+	eepromStop();
+	check("within a page", ami.m.akiko.nvram[0x21F] << 8 | ami.m.akiko.nvram[0x210], 0x5AC3);
+	ami.m.akiko.nvram[0x220] = 0x99;
+	eepromStart(), eepromSend(0xA4), eepromSend(0x1F), eepromStart();
+	check("it reads", eepromSend(0xA5), 1);
+	check("a byte", eepromTake(true), 0x5A);
+	check("and the next, past the page", eepromTake(false), 0x99);
+	eepromStop();
+	eepromStart();
+	check("another device isn't there", eepromSend(0x50), 0);
+	eepromStop();
+	// The drive
+	uint8_t p[32];
+	cdSent = cdSeen = 0;
+	akikoPut(0x10, SECTORS, 0xFFFFFFFF);
+	akikoPut(0x14, TALK, 0xFFFFFFFF);
+	cdSay((uint8_t[]) { 0x17 }, 1);
+	check("whether there's a disc", cdHear(p, 21) && p[0] == 0x17 && p[1] == 1, 1);
+	cdSay((uint8_t[]) { 0x24, 0, 0, 0, 0, 0, 0, 3, 0, 0, 0, 0 }, 12);
+	check("to the lead-in", cdHear(p, 3) && p[0] == 0x24 && !(p[1] & 0x80), 1);
+	static const uint64_t want[] = { 0x41A0010000, 0x01A1020000, 0x01A2001545, 0x4101000200, 0x0102001525 };
+	unsigned found = 0;
+	for (int i = 0; i < 15; i++) {
+		check("a line of the contents", cdHear(p, 16) && p[0] == 6, 1);
+		uint32_t const v = (uint32_t) p[5] << 24 | (uint32_t) p[10] << 16 | (uint32_t) p[11] << 8 | p[12];
+		found += v == (uint32_t) want[i / 3] && p[3] == want[i / 3] >> 32;
+	}
+	check("each three times", found, 15);
+	cdSay((uint8_t[]) { 0x32 }, 1);
+	do {
+		check("an answer", cdHear(p, 1) || true, 1);
+	} while (p[0] != 0x32);
+	cdHear(p, 2);
+	akikoPut(0x20, 0x00030000, 0xFFFF0000);
+	akikoPut(0x24, 0x04000000, 0xFFFFFFFF);
+	cdSay((uint8_t[]) { 0x44, 0, 2, 0x10, 0, 0x15, 0x45, 0x80, 0x40, 0, 4, 0 }, 12);
+	check("to read from sector 10", cdHear(p, 3) && p[0] == 0x44 && p[1] == 2, 1);
+	for (int i = 0; i < 100 && !(akikoRead(&ami, 4) >> 25 & 1); i++) {
+		amiRunFrame(&ami);
+	}
+	check("two buffers full, and then no room", akikoRead(&ami, 0x20) >> 16, 0);
+	check("numbered", ami.chip[SECTORS + 3] << 8 | ami.chip[SECTORS + 0x1003], 1);
+	check("with what's on the disc", ami.chip[SECTORS + 16] << 8 | ami.chip[SECTORS + 0x1000 + 2351], 26 << 8 | (uint8_t) (11 + 2351));
+	akikoPut(0x20, 0x00040000, 0xFFFF0000);
+	check("a buffer more", akikoRead(&ami, 0x20) >> 16, 4);
+	check("the interrupt let go", akikoRead(&ami, 4) >> 25 & 3, 0);
+	// Sound, from two sectors before its end
+	akikoPut(0x24, 0x80000000, 0xFFFFFFFF);
+	cdSay((uint8_t[]) { 0x54, 0, 0x15, 0x43, 0, 0x15, 0x45, 0, 0, 0, 4, 0 }, 12);
+	check("to play", cdHear(p, 3) && p[0] == 0x54 && p[1] & 8, 1);
+	int loudest = 0;
+	amiWrite(&ami, 0xBFE200, 3, 0, 1);
+	amiWrite(&ami, 0xBFE000, 1, 0, 1);   // (the ROM here has put it low)
+	akikoPut(0x1C, (uint8_t) (cdSeen + 3), 0xFF);
+	for (int i = 0; i < 100 && !(akikoRead(&ami, 4) >> 28 & 1); i++) {
+		amiRunFrame(&ami);
+		for (int n = 0; n < ami.soundFrames * 2; n++) {
+			loudest = ami.samples[n] > loudest ? ami.samples[n] : loudest;
+		}
+	}
+	check("it's heard", loudest, 0x1000 * 3 / 4);
+	check("with its subcode", akikoRead(&ami, 4) >> 31, 1);
+	check("and told of at its end", cdHear(p, 3) && p[0] == 4 && !(p[1] & 0x78), 1);
+	// The pads
+	ami.input.pads = true;
+	ami.input.lines[1] = AMI_FIRE;
+	ami.input.pad[1] = AMI_PLAY;
+	amiWrite(&ami, 0xBFE200, 0x83, 0, 1);
+	amiWrite(&ami, 0xBFE000, 0x81, 0, 1);
+	amiWrite(&ami, 0xDFF034, 0x2000, 1, 1);
+	unsigned sent = 0;
+	for (int i = 0; i < 9; i++) {
+		sent = sent << 1 | (amiRead(&ami, 0xDFF016, 1, 1) >> 14 & 1);
+		amiWrite(&ami, 0xBFE000, 0x01, 0, 1);
+		amiWrite(&ami, 0xBFE000, 0x81, 0, 1);
+	}
+	check("a pad's buttons, red and play down", sent, 0x17A & 0x1FF);
+	ami.input = (struct AmiInput) { 0 };
+	amiDisc(&ami, NULL);
+	check("the lid opened", cdHear(p, 3) && p[0] == 0x0A && !p[1], 1);
+	ami.model = AMI_A500;
+	amiPower(&ami);
+	frames(1);
+}
+
 // AGA: the A1200's chips. The fetches' words are vAmigaTS's fmode01 to 11o, by its photos of one
 static void aga(void) {
 	amiPower(&ami);
@@ -1113,6 +1295,7 @@ int main(void) {
 	serial();
 	ecs();
 	aga();
+	cd32();
 	batteryClock();
 	eventCounts();
 	motorLine();

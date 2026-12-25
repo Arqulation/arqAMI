@@ -30,9 +30,9 @@ endif()
 add_subdirectory(arqulators)
 
 find_package(Threads REQUIRED)
-add_library(arq_ami STATIC src/ami/ami.c src/ami/chips.c src/ami/keyboard.c src/ami/ide.c src/ami/hard.c src/ami/whdload.c src/ami/cpu.c src/ami/cpu20.c)
+add_library(arq_ami STATIC src/ami/ami.c src/ami/chips.c src/ami/keyboard.c src/ami/ide.c src/ami/akiko.c src/ami/cd.c src/ami/hard.c src/ami/whdload.c src/ami/cpu.c src/ami/cpu20.c)
 target_include_directories(arq_ami PUBLIC src)
-target_link_libraries(arq_ami PUBLIC arqulators-m68k arqulators-m68020 arqulators-cia arqulators-msm6242 arqulators-floppy arqulators-lha arqulators-common Threads::Threads)
+target_link_libraries(arq_ami PUBLIC arqulators-m68k arqulators-m68020 arqulators-cia arqulators-msm6242 arqulators-floppy arqulators-disc arqulators-lha arqulators-common Threads::Threads)
 target_compile_options(arq_ami PRIVATE -O3 -falign-functions=64)
 include(CheckIPOSupported)
 check_ipo_supported(RESULT ipo)
@@ -52,7 +52,7 @@ add_test(NAME ami COMMAND amitest)
 
 # The libretro core, with Arqulators' libretro pieces (core options, files) and RetroArch's archive reading
 # for games in a .zip or .7z
-add_library(arq_ami_libretro SHARED libretro/libretro.c)
+add_library(arq_ami_libretro SHARED libretro/libretro.c libretro/cds.c)
 if(ANDROID)
 	set_target_properties(arq_ami_libretro PROPERTIES OUTPUT_NAME arq_ami_libretro_android)
 endif()
@@ -64,7 +64,7 @@ target_link_options(arq_ami_libretro PRIVATE -Wl,--version-script=${ARQULATORS_L
 option(ARQ_AMI_APP "Build arq_ami, the standalone SDL2 app" OFF)
 if(ARQ_AMI_APP)
 	arqulators_app(arq_ami-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
-		SOURCES libretro/libretro.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro
+		SOURCES libretro/libretro.c libretro/cds.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro
 		LIBS arq_ami arqulators-disks arqulators-libretro)
 endif()
 

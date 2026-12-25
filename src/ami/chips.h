@@ -132,6 +132,7 @@ struct AmiChips {
 	uint8_t selected;                // the drive that's reading, or 4
 	uint8_t headCylinder, headSide;  // where its head was put
 	struct AmiKeyboard keyboard;
+	uint8_t padAt[2];                // how many of its buttons a CD32 pad has sent
 	uint8_t stick;                   // port 1 has a joystick in it, not the mouse
 	uint64_t ciaCheck, ciaAt;        // when the CIAs need looking at, and the E cycles they've run
 };
@@ -149,6 +150,7 @@ void chipsGrant(struct Ami* ami, uint64_t clock);
 uint16_t chipsRead(struct Ami* ami, uint32_t reg);
 void chipsWrite(struct Ami* ami, uint32_t reg, uint16_t data);
 void irqArrives(struct Ami* ami);   // the oldest change of interrupt level gets to the 68000
+void chipsSound(struct Ami* ami);                    // brings the sound up to the beam
 void ciasRun(struct Ami* ami);                       // to the present
 uint8_t ciasRead(struct Ami* ami, int which, unsigned reg);
 void ciasWrite(struct Ami* ami, int which, unsigned reg, uint8_t data);

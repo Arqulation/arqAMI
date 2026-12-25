@@ -52,6 +52,14 @@ static uint32_t cycleRead(unsigned size, uint32_t address) {
 		uint32_t const v = (uint32_t) p[0] << 24 | (uint32_t) p[1] << 16 | (uint32_t) p[2] << 8 | p[3];
 		return v >> shift & (size == 4 ? 0xFFFFFFFF : (1u << 8 * size) - 1);
 	}
+	if (machine->model == AMI_CD32 && whole - 0xB80000 < 0x40) {
+		// (32 bits wide. How long it takes isn't known: an access to the chips here)
+		aligned();
+		chipsRun(machine, machine->m.clock / 2);
+		uint32_t const v = akikoRead(machine, whole & 0x3C);
+		machine->m.clock += 4;
+		return v >> shift & (size == 4 ? 0xFFFFFFFF : (1u << 8 * size) - 1);
+	}
 	uint32_t v = 0;
 	aligned();
 	while (size) {
@@ -81,6 +89,15 @@ static void cycleWrite(unsigned size, uint32_t address, uint32_t data) {
 		for (unsigned i = 0; i < size; i++) {
 			p[(address & 3) + i] = (uint8_t) (data >> 8 * (size - 1 - i));
 		}
+		machine->m.clock += 4;
+		return;
+	}
+	if (machine->model == AMI_CD32 && (address & 0xFFFFFC) - 0xB80000 < 0x40) {
+		unsigned const up = 8 * (4 - (address & 3) - size);
+		uint32_t const mask = (size == 4 ? 0xFFFFFFFF : (1u << 8 * size) - 1) << up;
+		chipsRun(machine, machine->m.clock / 2);
+		akikoWrite(machine, address & 0x3C, data << up, mask);
+		machine->quietTo = machine->plainTo = 0;
 		machine->m.clock += 4;
 		return;
 	}

@@ -6,6 +6,7 @@
 
 // The Amiga: one machine, with the model as a setting.
 
+#include "akiko.h"
 #include "chips.h"
 #include "cia.h"
 #include "disk.h"
@@ -32,9 +33,14 @@ enum {
 enum { AMI_UP = 1, AMI_DOWN = 2, AMI_LEFT = 4, AMI_RIGHT = 8, AMI_FIRE = 16, AMI_SECOND = 32, AMI_THIRD = 64 };
 enum AmiPort { AMI_PORT_AUTO, AMI_PORT_MOUSE, AMI_PORT_JOYSTICK };   // what's in port 1; auto: the one last used
 
+// The CD32 pad's other buttons; its red one is FIRE and its blue one SECOND
+enum { AMI_YELLOW = 1, AMI_GREEN = 2, AMI_FORWARD = 4, AMI_REVERSE = 8, AMI_PLAY = 16 };
+
 struct AmiInput {
 	uint8_t keys[16];            // a bit for each key held, by its raw code
 	uint8_t lines[2];            // port 1's, the mouse's, and port 2's, the joystick's
+	uint8_t pad[2];              // the pads' other buttons
+	bool pads;                   // the CD32's pads are plugged in, not joysticks
 	int mouseX, mouseY;          // how far it moved, right and down
 	enum AmiPort port;
 };
@@ -45,6 +51,7 @@ struct AmiModelInfo {
 	enum AmiChipSet { AMI_OCS, AMI_ECS, AMI_AGA } chipSet;
 	uint32_t chipSize, slowSize;
 	uint32_t roms[4];       // the CRC-32s of the Kickstarts it runs, the best first, 0 after the last
+	uint32_t extended;      // and of the ROM it has besides, or 0
 	bool ready;             // whether arqAMI runs it yet
 };
 extern const struct AmiModelInfo amiModels[AMI_MODELS];
@@ -55,8 +62,10 @@ struct Ami {
 	enum AmiModel model;
 	bool ntsc;
 	uint8_t rom[AMI_ROM_SIZE];   // Kickstart, a 256 KB one twice over
+	uint8_t extended[AMI_ROM_SIZE];   // the CD32's other ROM, at $E00000
 	uint32_t romCrc;             // of the file, or of half of it when it's the same twice
 	struct ArqDisk* disks[AMI_DRIVES];
+	const struct AmiDisc* disc;  // the CD (amiDisc)
 	int drives;                  // how many are plugged in
 	uint8_t* hard;               // the hard disk's sectors (amiHard)
 	uint32_t hardSectors;
@@ -82,6 +91,7 @@ struct Ami {
 		struct Msm6242 battery;  // the clock with a battery, and when it was last run
 		uint64_t batteryAt;
 		struct AmiIde ide;
+		struct AmiAkiko akiko;
 		uint32_t fastAt;         // where the system has put the board's memory, 0 until it has
 		uint8_t fastLow, fastOff;   // the low half of that address, which is written first; off: told to go away
 		uint8_t written[AMI_WRITTEN_MOST * 2];   // what's being written to a disk, put on its track in one piece
@@ -95,12 +105,18 @@ struct Ami {
 	uint32_t palette[64];                       // the colour registers as the picture has them, and those at half brightness
 	int16_t samples[AMI_SOUND_MOST * 2];
 	int soundFrames;
+	int32_t discSector;                         // the sector whose sound this is, after the last sample before it
+	int16_t discSound[589][2];
 };
 
 // The Kickstart, from a file's bytes: false when they aren't one's size.
 bool amiSetRom(struct Ami* ami, const uint8_t* data, size_t size);
 // The CRC-32 that amiModels has for a ROM file: a 256 KB one's is the same stored twice over.
 uint32_t amiRomCrc(const uint8_t* data, size_t size);
+// The other ROM, of 512 KB
+bool amiSetExtended(struct Ami* ami, const uint8_t* data, size_t size);
+// Puts a disc in the CD32 (NULL takes it out). It stays the caller's
+void amiDisc(struct Ami* ami, const struct AmiDisc* disc);
 // Puts a disk in a drive (NULL takes it out). It stays the caller's, to close once it's out.
 void amiInsert(struct Ami* ami, int drive, struct ArqDisk* disk);
 // Gives the A600 or A1200 a hard disk, of 512 bytes a sector, before power; it stays the caller's. NULL takes it away

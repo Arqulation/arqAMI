@@ -10,12 +10,12 @@
 #include <string.h>
 
 const struct AmiModelInfo amiModels[AMI_MODELS] = {
-	[AMI_A500] = { "a500", "Amiga 500", AMI_OCS, 0x80000, 0x80000, { 0xC4F0F55F, 0xA6CE1636 }, true },
-	[AMI_A500PLUS] = { "a500plus", "Amiga 500+", AMI_ECS, 0x100000, 0, { 0xC3BDB240 }, true },
-	[AMI_A600] = { "a600", "Amiga 600", AMI_ECS, 0x100000, 0, { 0xFC24AE0D, 0x43B0DF7B }, true },
-	[AMI_A1200] = { "a1200", "Amiga 1200", AMI_AGA, 0x200000, 0, { 0x1483A091, 0x6C9B07D2 }, true },
-	[AMI_CDTV] = { "cdtv", "Amiga CDTV", AMI_ECS, 0x100000, 0, { 0xC4F0F55F }, false },
-	[AMI_CD32] = { "cd32", "Amiga CD32", AMI_AGA, 0x200000, 0, { 0x1E62D4A5 }, false },
+	[AMI_A500] = { "a500", "Amiga 500", AMI_OCS, 0x80000, 0x80000, { 0xC4F0F55F, 0xA6CE1636 }, 0, true },
+	[AMI_A500PLUS] = { "a500plus", "Amiga 500+", AMI_ECS, 0x100000, 0, { 0xC3BDB240 }, 0, true },
+	[AMI_A600] = { "a600", "Amiga 600", AMI_ECS, 0x100000, 0, { 0xFC24AE0D, 0x43B0DF7B }, 0, true },
+	[AMI_A1200] = { "a1200", "Amiga 1200", AMI_AGA, 0x200000, 0, { 0x1483A091, 0x6C9B07D2 }, 0, true },
+	[AMI_CDTV] = { "cdtv", "Amiga CDTV", AMI_ECS, 0x100000, 0, { 0xC4F0F55F }, 0, false },
+	[AMI_CD32] = { "cd32", "Amiga CD32", AMI_AGA, 0x200000, 0, { 0x1E62D4A5 }, 0x87746BE2, true },
 };
 
 double amiClockHz(const struct Ami* a) { return a->ntsc ? 7159090.0 : 7093790.0; }
@@ -42,6 +42,21 @@ bool amiSetRom(struct Ami* a, const uint8_t* data, size_t size) {
 	return true;
 }
 
+bool amiSetExtended(struct Ami* a, const uint8_t* data, size_t size) {
+	if (size != AMI_ROM_SIZE) {
+		return false;
+	}
+	memcpy(a->extended, data, size);
+	return true;
+}
+
+void amiDisc(struct Ami* a, const struct AmiDisc* disc) {
+	a->disc = disc;
+	if (a->m.cia[1].kind == CIA_8520 && a->model == AMI_CD32) {   // (as below)
+		akikoDisc(a);
+	}
+}
+
 void amiInsert(struct Ami* a, int drive, struct ArqDisk* disk) {
 	if (a->m.cia[1].kind == CIA_8520) {   // (it has been powered)
 		chipsDiskLeaves(a, drive);
@@ -62,7 +77,12 @@ void amiHard(struct Ami* a, uint8_t* data, uint32_t sectors, uint8_t* touched, u
 
 // --- The 68000's bus
 
-static bool overlay(const struct Ami* a) { return ciaPortA(&a->m.cia[0]) & 1; }
+// (The CD32 has the CD's sound on the same pin, so there the ROM goes for good the first time it's low)
+static bool overlay(const struct Ami* a) { return a->model == AMI_CD32 ? !a->m.akiko.uncovered : ciaPortA(&a->m.cia[0]) & 1; }
+
+static const uint8_t* romAt(const struct Ami* a, uint32_t address) {
+	return (a->model == AMI_CD32 && address >= 0xE00000 && address < 0xE80000 ? a->extended : a->rom) + (address & (AMI_ROM_SIZE - 1));
+}
 
 // An access to the chips' bus waits for a slot: its second colour clock is the one that needs it
 static void waitChips(struct Ami* a) {
@@ -116,7 +136,7 @@ static uint16_t chipBus(struct Ami* a, uint16_t data) {
 // (vAmigaTS's custC, custD and customD2, on an A500 and an A500+). With Gayle they're only at the end, as the same tests
 // have it on an A1200; the A600's isn't known to be the same
 static bool chipsAt(const struct Ami* a, uint32_t address) {
-	if (a->model == AMI_A600 || a->model == AMI_A1200) {
+	if (a->model == AMI_A600 || a->model == AMI_A1200 || a->model == AMI_CD32) {
 		return address >> 16 == 0xDF;
 	}
 	return address >= 0xC00000 && address < 0xE00000 && !(address >= 0xD80000 && address < 0xDE0000);
@@ -139,7 +159,7 @@ uint8_t* amiWide(struct Ami* a, uint32_t address, bool read) {
 	if (address < 0x200000) {
 		return read && overlay(a) ? a->rom + (address & (AMI_ROM_SIZE - 1)) : a->chip + (address & (amiModels[a->model].chipSize - 1));
 	}
-	return read && address >= 0xF80000 ? a->rom + (address & (AMI_ROM_SIZE - 1)) : NULL;
+	return read && (address >= 0xF80000 || (a->model == AMI_CD32 && address >= 0xE00000 && address < 0xE80000)) ? (uint8_t*) romAt(a, address) : NULL;
 }
 
 void amiWaitChips(struct Ami* a) { waitChips(a); }
@@ -149,7 +169,7 @@ uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
 	a->quietTo = a->plainTo = 0;
 	// (The ROM is at $E00000 too: vAmigaTS's kickmirror1)
 	if (address >= 0xF80000 || (address >= 0xE00000 && address < 0xE80000) || (address < 0x200000 && overlay(a))) {
-		const uint8_t* const p = a->rom + (address & (AMI_ROM_SIZE - 1));
+		const uint8_t* const p = romAt(a, address);
 		return (uint16_t) (p[0] << 8 | p[1]);
 	}
 	const uint8_t* const fast = amiFast(a, address);
@@ -253,8 +273,9 @@ void amiPower(struct Ami* a) {
 	memset(a->slow, 0, sizeof(a->slow));
 	memset(a->fast, 0, a->fastSize);
 	memset(a->picture, 0, sizeof(a->picture));
-	a->drives = a->drives ? a->drives : 1;
+	a->drives = a->model == AMI_CD32 ? 0 : a->drives ? a->drives : 1;
 	idePower(a);
+	akikoPower(a);
 	chipsPower(a);
 	msm6242Power(&a->m.battery, a->startTime);
 	amiCpuPower(a);
@@ -263,8 +284,11 @@ void amiPower(struct Ami* a) {
 void amiReset(struct Ami* a) {
 	batteryRun(a);
 	struct Msm6242 const battery = a->m.battery;
+	uint8_t saved[AKIKO_NVRAM];
+	memcpy(saved, a->m.akiko.nvram, sizeof(saved));
 	amiPower(a);
 	a->m.battery = battery;
+	memcpy(a->m.akiko.nvram, saved, sizeof(saved));
 }
 
 void amiRunFrame(struct Ami* a) {
@@ -287,7 +311,7 @@ void amiRunFrame(struct Ami* a) {
 
 // --- Save states: "arqAMI", a version and the model; the machine, the CPU and the memory it has
 
-enum { STATE_VERSION = 18, STATE_HEAD = 16 };
+enum { STATE_VERSION = 19, STATE_HEAD = 16 };
 enum { INSTRUCTION_MOST = 1 << 22 };
 
 size_t amiStateSize(const struct Ami* a) {
@@ -347,6 +371,7 @@ bool amiLoadState(struct Ami* a, const void* in, size_t size) {
 	if (amiModels[a->model].chipSet != AMI_AGA) {
 		a->m.clock &= ~UINT64_C(1);   // (the 68000's, but not the 68EC020's)
 	}
+	akikoLoaded(a);
 	chipsLoaded(a);
 	msm6242Loaded(&a->m.battery);
 	ideLoaded(a);

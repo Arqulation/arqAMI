@@ -57,7 +57,7 @@ void irqArrives(struct Ami* a) {
 
 static void levels(struct Ami* a, uint64_t slot) {
 	struct AmiChips* const c = &a->m.chips;
-	uint16_t const cias = (uint16_t) ((a->m.cia[0].irq || ideAsks(a) ? INT_PORTS : 0) | (a->m.cia[1].irq ? INT_EXTER : 0));
+	uint16_t const cias = (uint16_t) ((a->m.cia[0].irq || ideAsks(a) || akikoAsks(a) ? INT_PORTS : 0) | (a->m.cia[1].irq ? INT_EXTER : 0));
 	c->intreq |= cias;
 	uint16_t const on = c->intena & INT_MASTER ? c->intreq & c->intena & 0x3FFF : 0;
 	uint8_t const level = on & INT_EXTER ? 6 : on & (INT_RBF | INT_SYNC) ? 5 : on & 15 * INT_SOUND ? 4 : on & (INT_COPPER | INT_VBLANK | INT_BLIT) ? 3 :
@@ -84,6 +84,8 @@ static void ciasNext(struct Ami* a) {
 	uint32_t const x = ciaNext(&a->m.cia[0]), y = ciaNext(&a->m.cia[1]);
 	c->ciaCheck = (c->ciaAt + (x < y ? x : y)) * 5;
 	c->ciaCheck = c->keyboard.next < c->ciaCheck ? c->keyboard.next : c->ciaCheck;
+	uint64_t const akiko = akikoNext(a);
+	c->ciaCheck = akiko < c->ciaCheck ? akiko : c->ciaCheck;
 }
 
 void ciasRun(struct Ami* a) {
@@ -96,6 +98,7 @@ void ciasRun(struct Ami* a) {
 		c->ciaAt = now;
 	}
 	keyboardRun(a);
+	akikoRun(a);
 	ciasNext(a);
 	levels(a, a->m.chips.clock);
 }
@@ -568,8 +571,14 @@ static void soundRun(struct Ami* a, uint64_t until) {
 			if (c->samplePhase >= hz) {
 				c->samplePhase -= hz;
 				if (a->soundFrames < AMI_SOUND_MOST) {
-					a->samples[2 * a->soundFrames] = (int16_t) (c->heard[0] * 3 / 2 / c->heardClocks);
-					a->samples[2 * a->soundFrames + 1] = (int16_t) (c->heard[1] * 3 / 2 / c->heardClocks);
+					int32_t out[2] = { c->heard[0] * 3 / 2 / c->heardClocks, c->heard[1] * 3 / 2 / c->heardClocks };
+					if (a->m.akiko.playing) {
+						akikoSound(a, out);
+						out[0] = out[0] < -32768 ? -32768 : out[0] > 32767 ? 32767 : out[0];
+						out[1] = out[1] < -32768 ? -32768 : out[1] > 32767 ? 32767 : out[1];
+					}
+					a->samples[2 * a->soundFrames] = (int16_t) out[0];
+					a->samples[2 * a->soundFrames + 1] = (int16_t) out[1];
 					a->soundFrames++;
 				}
 				c->heard[0] = c->heard[1] = c->heardClocks = 0;
@@ -2569,6 +2578,18 @@ static void setHalf(uint32_t* p, uint32_t reg, uint16_t data) {
 	}
 }
 
+// A CD32 pad sends its buttons one by one on the second button's pin while the third's is driven low, the next for
+// each clock on the first's: blue, red, yellow, green, the two at its shoulders and play, then a 1 and zeros after it,
+// by which it's known
+static bool padSends(const struct Ami* a, int port) {
+	return a->input.pads && (a->m.chips.potgo >> 4 * port & 0x300) == 0x200;
+}
+static bool padLow(const struct Ami* a, int port) {
+	uint8_t const l = a->input.lines[port], at = a->m.chips.padAt[port];
+	unsigned const held = (l & AMI_SECOND ? 1u : 0) | (l & AMI_FIRE ? 2u : 0) | (a->input.pad[port] & 31u) << 2;
+	return at < 7 ? held >> at & 1 : at > 7;
+}
+
 // A joystick's switches are on the wires the mouse turns its counters with, whose low two bits show them
 static uint16_t portCount(const struct Ami* a, int port) {
 	const struct AmiChips* const c = &a->m.chips;
@@ -2630,7 +2651,8 @@ uint16_t chipsRead(struct Ami* a, uint32_t reg) {
 	case 0x016: {   // a pin that isn't driven is pulled up, and a button pulls it down
 		uint16_t pins = (uint16_t) ((c->potgo | ~c->potgo >> 1) & 0x5500);
 		for (int i = 0; i < 2; i++) {
-			pins &= (uint16_t) ~((a->input.lines[i] & AMI_SECOND ? 0x400 : 0) << 4 * i | (a->input.lines[i] & AMI_THIRD ? 0x100 : 0) << 4 * i);
+			bool const second = padSends(a, i) ? padLow(a, i) : a->input.lines[i] & AMI_SECOND;
+			pins &= (uint16_t) ~((second ? 0x400 : 0) << 4 * i | (a->input.lines[i] & AMI_THIRD ? 0x100 : 0) << 4 * i);
 		}
 		return pins;
 	}
@@ -2761,7 +2783,12 @@ static void writeRegister(struct Ami* a, uint32_t reg, uint16_t data, uint64_t s
 	case 0x02E: c->copDanger = data >> 1 & 1; break;
 	case 0x030: soundChange(a); c->serdat = data; c->serialFull = 1; c->serialWait = 1; break;
 	case 0x032: c->serper = data; break;
-	case 0x034: c->potgo = data; break;
+	case 0x034:
+		c->potgo = data;
+		for (int i = 0; i < 2; i++) {
+			c->padAt[i] = padSends(a, i) ? c->padAt[i] : 0;
+		}
+		break;
 	case 0x036: c->mouse[0] = c->mouse[1] = (uint16_t) ((c->mouse[0] & 0x0303) | (data & 0xFCFC)); break;
 	case 0x040: b->con0 = data; break;
 	case 0x042: b->con1 = data; break;
@@ -2874,8 +2901,19 @@ void ciasWrite(struct Ami* a, int which, unsigned reg, uint8_t data) {
 	a->plainTo = 0;
 	ciasRun(a);
 	struct Cia* const c = &a->m.cia[which];
-	uint8_t const was = ciaPortB(c);
+	uint8_t const was = ciaPortB(c), wasA = ciaPortA(c);
+	if (!which && a->m.akiko.playing) {
+		chipsSound(a);
+	}
 	ciaWrite(c, reg, data);
+	if (!which) {
+		uint8_t const now = ciaPortA(c);
+		a->m.akiko.uncovered |= !(now & 1);
+		for (int i = 0; i < 2; i++) {
+			// (Nothing here tells which edge it goes on)
+			a->m.chips.padAt[i] += padSends(a, i) && wasA & ~now & 0x40 << i && a->m.chips.padAt[i] < 8;
+		}
+	}
 	if (which && ciaPortB(c) != was) {
 		drivePort(a, was, ciaPortB(c));
 	}
@@ -2890,6 +2928,7 @@ void ciasWrite(struct Ami* a, int which, unsigned reg, uint8_t data) {
 
 // --- Power
 
+void chipsSound(struct Ami* a) { soundChange(a); }
 void chipsLevels(struct Ami* a) { levels(a, a->m.chips.clock); }
 
 void chipsFinish(struct Ami* a) {
@@ -2915,6 +2954,7 @@ void chipsReset(struct Ami* a) {
 	c->blit.busy = 0;
 	c->diskOn = 0;
 	ciasRun(a);
+	akikoReset(a);
 	ciaReset(&a->m.cia[0]);
 	ciaReset(&a->m.cia[1]);
 	// (The A500's late carry passes 0 at line 4,096, where the system leaves an alarm. A game made to start on the
@@ -2955,6 +2995,8 @@ void chipsLoaded(struct Ami* a) {
 	c->h %= AMI_LINE_CLOCKS;
 	c->v &= 511;
 	c->longField &= 1;
+	c->padAt[0] = c->padAt[0] > 8 ? 8 : c->padAt[0];
+	c->padAt[1] = c->padAt[1] > 8 ? 8 : c->padAt[1];
 	c->fieldLines = (uint8_t) ((chipsSixty(a) ? AMI_LINES_NTSC : AMI_LINES_PAL) - 256 - !c->longField);
 	c->fetchAt &= aga(a) ? 31 : 7;
 	c->copState = c->copState > COP_JUMP2 ? COP_OFF : c->copState;

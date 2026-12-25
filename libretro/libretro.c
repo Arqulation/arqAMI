@@ -5,6 +5,7 @@
 #include "disks.h"
 #include "files.h"
 #include "keys.h"
+#include "cds.h"
 #include "options.h"
 #include "osk.h"
 #include "ami/ami.h"
@@ -35,7 +36,7 @@ static bool loaded;
 static uint32_t shown[AMI_WIDTH * AMI_HEIGHT];   // the picture with the keyboard over it
 
 #define DISK_EXTENSIONS "adf|ipf"
-#define GAME_FILES DISK_EXTENSIONS "|m3u|lha"
+#define GAME_FILES DISK_EXTENSIONS "|m3u|lha|" CD_IMAGES
 
 // --- The options
 
@@ -62,10 +63,10 @@ static const struct KeysName keyNames[] = {
 
 static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_ami_model", "Machine", NULL,
-		"The Amiga 500 runs most floppy games. Hard-disk games (.lha) always have the 1200, or the 600 if that's chosen. The 500+ and the 600 have more of their memory where the chips reach it, "
+		"The Amiga 500 runs most floppy games. Hard-disk games (.lha) always have the 1200, or the 600 if that's chosen, and CDs the CD32. The 500+ and the 600 have more of their memory where the chips reach it, "
 		"and a newer Kickstart that some older games don't start with. The 1200 is for games marked AGA or A1200. "
 		"Applies when a game is loaded.",
-		NULL, "system", { { "a500", "Amiga 500" }, { "a500plus", "Amiga 500+" }, { "a600", "Amiga 600" }, { "a1200", "Amiga 1200" }, { NULL, NULL } }, "a500" },
+		NULL, "system", { { "a500", "Amiga 500" }, { "a500plus", "Amiga 500+" }, { "a600", "Amiga 600" }, { "a1200", "Amiga 1200" }, { "cd32", "Amiga CD32" }, { NULL, NULL } }, "a500" },
 	{ "arq_ami_region", "Region", NULL,
 		"PAL: 50 frames a second, as most Amigas and their games are. NTSC: 60. A hard-disk game that asks for one gets it. Applies on Restart.",
 		NULL, "system", { { "pal", "PAL (50 Hz)" }, { "ntsc", "NTSC (60 Hz)" }, { NULL, NULL } }, "pal" },
@@ -85,6 +86,10 @@ static struct retro_core_option_v2_definition optionDefinitions[] = {
 		"What's in the mouse's port. Auto: the mouse, until controller 2 is used as a joystick there. Controller 1 "
 		"is always the joystick in port 2, where most games want it.",
 		NULL, "input", { { "auto", "Auto" }, { "mouse", "Mouse" }, { "joystick", "Joystick" }, { NULL, NULL } }, "auto" },
+	{ "arq_ami_pads", "Controller Type", NULL,
+		"Auto: the CD32 has its own pads and the other machines joysticks. Some hard-disk games use a CD32 pad's buttons too. "
+		"A is its red button, B blue, X yellow, Y green, L and R the shoulders and Start is play; with joysticks, those past A and B press keys.",
+		NULL, "input", { { "auto", "Auto" }, { "joystick", "Joysticks" }, { "cd32", "CD32 Pads" }, { NULL, NULL } }, "auto" },
 	{ "arq_ami_mouse_stick", "Mouse on the Right Stick", NULL,
 		"The right stick moves the mouse. R2 is its left button and L2 its right one, with this on or off.",
 		NULL, "input", SWITCH_VALUES, "enabled" },
@@ -191,21 +196,44 @@ static const struct {
 	{ RETRO_DEVICE_ID_JOYPAD_A, AMI_FIRE, "Fire" }, { RETRO_DEVICE_ID_JOYPAD_B, AMI_SECOND, "Fire 2" },
 };
 enum { STICK = sizeof(stick) / sizeof(*stick) };
+// A CD32 pad's
+static const struct {
+	unsigned id;
+	uint8_t button;
+	const char* name;
+} padButtons[] = {
+	{ RETRO_DEVICE_ID_JOYPAD_X, AMI_YELLOW, "Yellow Button" }, { RETRO_DEVICE_ID_JOYPAD_Y, AMI_GREEN, "Green Button" },
+	{ RETRO_DEVICE_ID_JOYPAD_R, AMI_FORWARD, "Right Shoulder (Forward)" }, { RETRO_DEVICE_ID_JOYPAD_L, AMI_REVERSE, "Left Shoulder (Reverse)" },
+	{ RETRO_DEVICE_ID_JOYPAD_START, AMI_PLAY, "Play/Pause" },
+};
+enum { PAD_BUTTONS = sizeof(padButtons) / sizeof(*padButtons) };
+static bool padHas(unsigned id) {
+	for (int i = 0; i < PAD_BUTTONS; i++) {
+		if (ami.input.pads && padButtons[i].id == id) {
+			return true;
+		}
+	}
+	return false;
+}
 
 static void giveDescriptors(void) {
 	static const struct OskPage* const pages[] = { &keyboardPage, &numberPage };
 	oskUse(pages, oskWanted ? 2 : 0);
-	static struct retro_input_descriptor d[2 * STICK + BUTTONS + 6];
+	static struct retro_input_descriptor d[2 * STICK + 2 * PAD_BUTTONS + BUTTONS + 6];
 	static char names[BUTTONS][24];
 	unsigned n = 0;
 	for (unsigned port = 0; port < 2; port++) {
 		for (int i = 0; i < STICK; i++) {
-			d[n++] = (struct retro_input_descriptor) { port, RETRO_DEVICE_JOYPAD, 0, stick[i].id, stick[i].name };
+			d[n++] = (struct retro_input_descriptor) { port, RETRO_DEVICE_JOYPAD, 0, stick[i].id,
+				!ami.input.pads ? stick[i].name : stick[i].line == AMI_FIRE ? "Red Button" : stick[i].line == AMI_SECOND ? "Blue Button" : stick[i].name };
+		}
+		for (int i = 0; ami.input.pads && i < PAD_BUTTONS; i++) {
+			d[n++] = (struct retro_input_descriptor) { port, RETRO_DEVICE_JOYPAD, 0, padButtons[i].id, padButtons[i].name };
 		}
 	}
 	for (int i = 0; i < BUTTONS; i++) {
 		for (const struct KeysName* k = keyNames; k->name; k++) {
-			if (k->key == buttonKeys[i]) {
+			if (k->key == buttonKeys[i] && !padHas(buttons[i].id)) {
 				snprintf(names[i], sizeof(names[i]), "Key: %s", k->name);
 				d[n++] = (struct retro_input_descriptor) { 0, RETRO_DEVICE_JOYPAD, 0, buttons[i].id, names[i] };
 			}
@@ -228,6 +256,7 @@ static void readOptions(void) {
 	optionsRefresh(environ_cb);
 	ami.input.port = optionIs(environ_cb, "arq_ami_port1", "mouse") ? AMI_PORT_MOUSE :
 		optionIs(environ_cb, "arq_ami_port1", "joystick") ? AMI_PORT_JOYSTICK : AMI_PORT_AUTO;
+	ami.input.pads = optionIs(environ_cb, "arq_ami_pads", "cd32") || (ami.model == AMI_CD32 && !optionIs(environ_cb, "arq_ami_pads", "joystick"));
 	stickMouse = !optionIs(environ_cb, "arq_ami_mouse_stick", "disabled");
 	oskWanted = !optionIs(environ_cb, "arq_ami_osk", "disabled");
 	const char* const speed = optionValue(environ_cb, "arq_ami_mouse_speed");
@@ -286,9 +315,13 @@ static void readInput(void) {
 			lines |= pads[port][stick[i].id] ? stick[i].line : 0;
 		}
 		ami.input.lines[!port] = lines;
+		ami.input.pad[!port] = 0;
+		for (int i = 0; i < PAD_BUTTONS; i++) {
+			ami.input.pad[!port] |= pads[port][padButtons[i].id] ? padButtons[i].button : 0;
+		}
 	}
 	for (int i = 0; i < BUTTONS; i++) {
-		if (buttonKeys[i] >= 0 && pads[0][buttons[i].id]) {
+		if (buttonKeys[i] >= 0 && pads[0][buttons[i].id] && !padHas(buttons[i].id)) {
 			press(buttonKeys[i]);
 		}
 	}
@@ -333,6 +366,8 @@ void retro_set_environment(retro_environment_t cb) {
 	bool noGame = true;  // (a computer starts without a disk)
 	cb(RETRO_ENVIRONMENT_SET_SUPPORT_NO_GAME, &noGame);
 	arqVfsSetup(cb);
+	static const struct retro_system_content_info_override whole[] = { { CD_IMAGES, true, false }, { NULL, false, false } };
+	cb(RETRO_ENVIRONMENT_SET_CONTENT_INFO_OVERRIDE, (void*) whole);   // (a CD isn't read into memory)
 	keysOptions(optionDefinitions, "arq_ami_key_", keyNames);
 	optionsGive(cb, &options);
 	struct retro_log_callback log;
@@ -411,6 +446,14 @@ void retro_run(void) {
 
 // --- The Kickstart, by its CRC-32 whatever the file is called
 
+static bool useExtended(const char* path, uint32_t crc) {
+	size_t size = 0;
+	uint8_t* const data = arqReadFile(path, &size);
+	bool const good = data && size == AMI_ROM_SIZE && amiRomCrc(data, size) == crc && amiSetExtended(&ami, data, size);
+	free(data);
+	return good;
+}
+
 static bool useRom(const char* path, uint32_t crc) {
 	size_t size = 0;
 	uint8_t* const data = arqReadFile(path, &size);
@@ -428,6 +471,7 @@ static const char* const romNames[AMI_MODELS] = {
 	[AMI_A500PLUS] = "Kickstart 2.04 (kick37175.A500)",
 	[AMI_A600] = "Kickstart 2.05 (kick37350.A600)",
 	[AMI_A1200] = "Kickstart 3.1 (kick40068.A1200)",
+	[AMI_CD32] = "Kickstart 3.1 (kick40060.CD32)",
 };
 
 static void chooseModel(void) {
@@ -439,31 +483,32 @@ static void chooseModel(void) {
 	}
 }
 
-static bool findRom(void) {
+typedef bool (*UseRom)(const char* path, uint32_t crc);
+static bool findRom(const uint32_t* first, UseRom use) {
 	// The usual names first, which saves reading the whole folder
 	static const char* const names[] = { "kick34005.A500", "kick33180.A500", "kick13.rom", "kick37175.A500", "kick40063.A600", "kick37350.A600",
-		"kick40068.A1200", "kick39106.A1200", "kick40060.CD32" };
+		"kick40068.A1200", "kick39106.A1200", "kick40060.CD32", "kick40060.CD32.ext" };
 	const char* folder = NULL;
 	if (!environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &folder) || !folder) {
 		return false;
 	}
 	char path[4096];
-	for (const uint32_t* crc = amiModels[ami.model].roms; *crc; crc++) {
+	for (const uint32_t* crc = first; *crc; crc++) {
 		for (size_t i = 0; i < sizeof(names) / sizeof(*names); i++) {
 			snprintf(path, sizeof(path), "%s/%s", folder, names[i]);
-			if (useRom(path, *crc)) {
+			if (use(path, *crc)) {
 				return true;
 			}
 		}
 	}
-	for (const uint32_t* crc = amiModels[ami.model].roms; *crc; crc++) {
+	for (const uint32_t* crc = first; *crc; crc++) {
 		DIR* const files = opendir(folder);
 		bool found = false;
 		for (const struct dirent* e; files && !found && (e = readdir(files));) {
 			struct stat about;
 			snprintf(path, sizeof(path), "%s/%s", folder, e->d_name);
 			found = !stat(path, &about) && S_ISREG(about.st_mode) && (about.st_size == AMI_ROM_SIZE || about.st_size == AMI_ROM_SIZE / 2) &&
-				useRom(path, *crc);
+				use(path, *crc);
 		}
 		if (files) {
 			closedir(files);
@@ -638,17 +683,28 @@ bool retro_load_game(const struct retro_game_info* game) {
 	}
 	optionsRefresh(environ_cb);
 	chooseModel();
+	bool const cd = game && game->path && cdsIs(game->path);
 	bool const hard = game && game->path && arqHasExtension(game->path, "lha");
-	ami.model = hard && ami.model != AMI_A600 ? AMI_A1200 : ami.model;
+	ami.model = hard && ami.model != AMI_A600 ? AMI_A1200 : cd ? AMI_CD32 : ami.model;
+	ami.model = game && !cd && ami.model == AMI_CD32 ? AMI_A1200 : ami.model;   // (it has no floppy drive)
 	const char* const fast = optionValue(environ_cb, "arq_ami_fast");
 	ami.fastSize = !fast || !strcmp(fast, "auto") ? (hard ? 8u << 20 : 0) : (uint32_t) atoi(fast) << 20;
 	ami.drives = drives();
 	ami.unexpanded = optionIs(environ_cb, "arq_ami_expansion", "disabled");
-	if (!findRom()) {
+	if (!findRom(amiModels[ami.model].roms, useRom)) {
 		arqLoadError(environ_cb, logger, "arqAMI", "the %s's %s isn't in the system folder", amiModels[ami.model].name, romNames[ami.model]);
 		return false;
 	}
-	if (hard) {
+	if (amiModels[ami.model].extended && !findRom((uint32_t[]) { amiModels[ami.model].extended, 0 }, useExtended)) {
+		arqLoadError(environ_cb, logger, "arqAMI", "the %s's extended ROM (kick40060.CD32.ext) isn't in the system folder", amiModels[ami.model].name);
+		return false;
+	}
+	if (cd) {
+		if (!cdsOpen(environ_cb, &ami, game->path)) {
+			arqLoadError(environ_cb, logger, "arqAMI", "the disc can't be read");
+			return false;
+		}
+	} else if (hard) {
 		if (!hardOpen(game)) {
 			return false;
 		}
@@ -686,6 +742,7 @@ bool retro_load_game_special(unsigned type, const struct retro_game_info* info, 
 
 void retro_unload_game(void) {
 	hardClose();
+	cdsClose();
 	disksClose();
 	loaded = false;
 }
@@ -724,5 +781,11 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code) {
 	(void) index, (void) enabled, (void) code;
 }
 
-void* retro_get_memory_data(unsigned id) { return loaded && id == RETRO_MEMORY_SYSTEM_RAM ? ami.chip : NULL; }
-size_t retro_get_memory_size(unsigned id) { return loaded && id == RETRO_MEMORY_SYSTEM_RAM ? amiModels[ami.model].chipSize : 0; }
+// (The CD32's own memory for its games' saves)
+static bool saves(unsigned id) { return loaded && ami.model == AMI_CD32 && id == RETRO_MEMORY_SAVE_RAM; }
+void* retro_get_memory_data(unsigned id) {
+	return saves(id) ? ami.m.akiko.nvram : loaded && id == RETRO_MEMORY_SYSTEM_RAM ? ami.chip : NULL;
+}
+size_t retro_get_memory_size(unsigned id) {
+	return saves(id) ? AKIKO_NVRAM : loaded && id == RETRO_MEMORY_SYSTEM_RAM ? amiModels[ami.model].chipSize : 0;
+}

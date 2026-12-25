@@ -10,10 +10,11 @@
 //   BARE=1      without the memory expansion
 //   FAST=8      megabytes of memory on an expansion board
 //   WHD=file    a hard-disk game's .lha, with SYSTEM=folder for WHDLoad and SAVES=file for the files it changes
+//   CD=image    a disc for the CD32, with EXTENDED=file for its other ROM
 //   HARD=file   the hard disk's sectors, for the A600 and A1200
 //   FRAMES=1    a line a frame: its number, its picture's CRC-32 and the PC
 //   INPUT="300+k40 310-k40 400+b16"  what is pressed and let go, and at which frame: a key (its raw code in
-//               hexadecimal), port 1's lines (a) or port 2's (b), or the mouse moving right (x) or down (y)
+//               hexadecimal), port 1's lines (a) or port 2's (b), port 2's CD32 pad's other buttons (p), or the mouse moving right (x) or down (y)
 //   SPARE=file,file…  disks for the first drive: INPUT's 500-d0 takes out what's in it and 550+d1 puts the first of them
 //               in (+d0 the one it began with)
 //   REGS=1      the chips' and the processor's main registers, at the end
@@ -22,6 +23,7 @@
 //   TIMES=1     how long the frames took: a line for every 250 of them, their average and their slowest
 //   STATES=1    saves and loads a state every 10 frames, through a machine filled with other bytes
 #include "ami/ami.h"
+#include "ami/cd.h"
 #include "ami/whdload.h"
 
 #include <stdio.h>
@@ -83,6 +85,8 @@ static void giveInput(const char* p, int frame) {
 		} else if (what == 'k') {
 			uint8_t const bit = (uint8_t) (1 << (n & 7));
 			ami.input.keys[n >> 3 & 15] = (uint8_t) (down ? ami.input.keys[n >> 3 & 15] | bit : ami.input.keys[n >> 3 & 15] & ~bit);
+		} else if (what == 'p') {
+			ami.input.pad[1] = (uint8_t) (down ? n : 0);
 		} else if (what == 'a' || what == 'b') {
 			ami.input.lines[what == 'b'] = (uint8_t) (down ? n : 0);
 		} else {
@@ -161,6 +165,21 @@ int main(int argc, char** argv) {
 		size_t length = 0;
 		uint8_t* const sectors = readFile(getenv("HARD"), &length);
 		amiHard(&ami, sectors, (uint32_t) (length / 512), NULL, 0);
+	}
+	static struct AmiDisc disc;
+	if (ami.model == AMI_CD32) {
+		data = getenv("EXTENDED") ? readFile(getenv("EXTENDED"), &size) : NULL;
+		if (!data || !amiSetExtended(&ami, data, size)) {
+			printf("no EXTENDED\n");
+			return 1;
+		}
+		free(data);
+		ami.input.pads = true;
+		if (getenv("CD") && !cdOpen(&disc, getenv("CD"), 0)) {
+			printf("bad disc\n");
+			return 1;
+		}
+		amiDisc(&ami, disc.with ? &disc : NULL);
 	}
 	bool const eachFrame = getenv("FRAMES") != NULL, states = getenv("STATES") != NULL, unhashed = getenv("NOHASH") != NULL;
 	amiPower(&ami);
@@ -245,6 +264,7 @@ int main(int argc, char** argv) {
 		amiInsert(&ami, i, NULL);
 		arqDiskClose(disk);
 	}
+	cdClose(&disc);
 	free(state);
 	return 0;
 }
