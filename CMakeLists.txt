@@ -31,7 +31,7 @@ add_subdirectory(arqulators)
 
 add_library(arq_ami STATIC src/ami/ami.c src/ami/chips.c src/ami/keyboard.c src/ami/cpu.c)
 target_include_directories(arq_ami PUBLIC src)
-target_link_libraries(arq_ami PUBLIC arqulators-m68k arqulators-cia arqulators-floppy arqulators-common)
+target_link_libraries(arq_ami PUBLIC arqulators-m68k arqulators-cia arqulators-msm6242 arqulators-floppy arqulators-common)
 target_compile_options(arq_ami PRIVATE -O3 -falign-functions=64)
 include(CheckIPOSupported)
 check_ipo_supported(RESULT ipo)

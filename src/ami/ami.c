@@ -94,6 +94,19 @@ static bool chipsAt(const struct Ami* a, uint32_t address) {
 	return address >= 0xC00000 && address < 0xE00000 && !(address >= 0xD80000 && address < 0xDE0000);
 }
 
+// The battery clock at $DC0000, a register every four bytes: the A500+'s own, and the one that came with the A500's
+// memory expansion
+static bool batteryAt(const struct Ami* a, uint32_t address) {
+	return address >> 16 == 0xDC && (a->model == AMI_A500PLUS || (a->model == AMI_A500 && !a->unexpanded));
+}
+
+static void batteryRun(struct Ami* a) {
+	uint64_t const passed = a->m.clock > a->m.batteryAt ? a->m.clock - a->m.batteryAt : 0;
+	a->m.batteryAt = a->m.clock;
+	// (Never more than a frame, but in a state that's wrong)
+	msm6242Run(&a->m.battery, passed < 1u << 24 ? (uint32_t) passed : 0, (uint32_t) amiClockHz(a));
+}
+
 uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
 	// (The ROM is at $E00000 too: vAmigaTS's kickmirror1)
 	if (address >= 0xF80000 || (address >= 0xE00000 && address < 0xE80000) || (address < 0x200000 && overlay(a))) {
@@ -126,6 +139,10 @@ uint16_t amiRead(struct Ami* a, uint32_t address, bool upper, bool lower) {
 		}
 		return data;
 	}
+	if (batteryAt(a, address) && lower) {
+		batteryRun(a);
+		return (uint16_t) (0xFFF0 | msm6242Read(&a->m.battery, address >> 2));
+	}
 	return 0xFFFF;
 }
 
@@ -153,6 +170,9 @@ void amiWrite(struct Ami* a, uint32_t address, uint16_t data, bool upper, bool l
 		waitChips(a);
 		chipBus(a, data);
 		chipsWrite(a, address & 0x1FE, data);
+	} else if (batteryAt(a, address) && lower) {
+		batteryRun(a);
+		msm6242Write(&a->m.battery, address >> 2, (uint8_t) data);
 	}
 }
 
@@ -165,7 +185,15 @@ void amiPower(struct Ami* a) {
 	memset(a->picture, 0, sizeof(a->picture));
 	a->drives = a->drives ? a->drives : 1;
 	chipsPower(a);
+	msm6242Power(&a->m.battery, a->startTime);
 	amiCpuPower(a);
+}
+
+void amiReset(struct Ami* a) {
+	batteryRun(a);
+	struct Msm6242 const battery = a->m.battery;
+	amiPower(a);
+	a->m.battery = battery;
 }
 
 void amiRunFrame(struct Ami* a) {
@@ -180,6 +208,7 @@ void amiRunFrame(struct Ami* a) {
 	amiCpuRun();
 	chipsRun(a, a->m.frameEnd / 2);
 	chipsFinish(a);
+	batteryRun(a);
 }
 
 // --- Save states: "arqAMI", a version and the model; the machine, the CPU and the memory it has
@@ -230,6 +259,7 @@ bool amiLoadState(struct Ami* a, const void* in, size_t size) {
 	}
 	a->m.clock &= ~UINT64_C(1);
 	chipsLoaded(a);
+	msm6242Loaded(&a->m.battery);
 	p += sizeof(a->m);
 	amiCpuStateLoad(p);
 	p += amiCpuStateSize();

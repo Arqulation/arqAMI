@@ -17,6 +17,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <sys/stat.h>
 
 static retro_environment_t environ_cb;
@@ -509,6 +510,17 @@ static const uint8_t* blankDisk(void) {
 	return disk;
 }
 
+// The player's date and time, in seconds since 2000 began
+static int64_t playersTime(void) {
+	time_t const now = time(NULL);
+	const struct tm* const t = localtime(&now);
+	if (!t || t->tm_year < 100) {
+		return 0;
+	}
+	int64_t const years = t->tm_year - 100;
+	return (((365 * years + (years + 3) / 4 + t->tm_yday) * 24 + t->tm_hour) * 60 + t->tm_min) * 60 + (t->tm_sec < 60 ? t->tm_sec : 59);
+}
+
 bool retro_load_game(const struct retro_game_info* game) {
 	enum retro_pixel_format format = RETRO_PIXEL_FORMAT_XRGB8888;
 	if (!environ_cb(RETRO_ENVIRONMENT_SET_PIXEL_FORMAT, &format)) {
@@ -537,6 +549,7 @@ bool retro_load_game(const struct retro_game_info* game) {
 			return false;
 		}
 	}
+	ami.startTime = playersTime();
 	amiPower(&ami);
 	sixty = chipsSixty(&ami);
 	toldNtsc = ami.ntsc;
@@ -562,7 +575,7 @@ void retro_reset(void) {
 	ami.drives = drives();
 	ami.unexpanded = optionIs(environ_cb, "arq_ami_expansion", "disabled");
 	disksDrives((unsigned) ami.drives - 1);
-	amiPower(&ami);
+	amiReset(&ami);
 	tellSpeed();
 }
 

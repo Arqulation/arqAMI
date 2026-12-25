@@ -41,7 +41,7 @@ every game of its kind starts and answers input.
 - [x] ECS: Agnus's megabyte, big blits and the copper's reach; Denise's super-high resolution, window and border
 - [x] ECS: switching between 50 and 60 Hz
 - [ ] ECS: programmable timings
-- [ ] The A500+'s battery clock
+- [x] The battery clock of the A500+ and of the A500's memory expansion
 - [ ] AGA: 8 bitplanes, 256 colours of 24 bits, HAM8, wide fetches, 64-dot sprites
 - [ ] The 68EC020 (new in Arqulators): its instructions, cache and bus sizing. A recompiler only if measuring on
       the slowest handheld says it's needed

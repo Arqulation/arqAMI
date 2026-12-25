@@ -596,6 +596,38 @@ static void ecs(void) {
 	frames(1);
 }
 
+// The battery clock: a register every four bytes, on the low half of the bus
+static int battery(int n) { return amiRead(&ami, 0xDC0000 + 4 * (uint32_t) n, 0, 1) & 15; }
+static void batteryClock(void) {
+	ami.startTime = INT64_C(9854) * 86400 + 86399;   // the last second of 2026-12-24
+	ami.model = AMI_A500PLUS;
+	amiPower(&ami);
+	check("the battery clock's day", battery(7) * 10 + battery(6), 24);
+	frames(49);
+	check("not yet a second later", battery(0), 9);
+	frames(1);
+	check("a second later", battery(1) * 10 + battery(0), 0);
+	check("the next day", battery(7) * 10 + battery(6), 25);
+	amiWrite(&ami, 0xDC0028, 7, 0, 1);
+	check("its year set", battery(10), 7);
+	amiReset(&ami);
+	check("and kept in a reset", battery(10), 7);
+	ami.model = AMI_A500;
+	amiPower(&ami);
+	check("the memory expansion's", battery(7) * 10 + battery(6), 24);
+	ami.unexpanded = true;
+	amiPower(&ami);
+	check("none without it", battery(7) * 10 + battery(6), 165);
+	ami.unexpanded = false;
+	ami.model = AMI_A600;
+	amiPower(&ami);
+	check("nor in an A600", battery(7) * 10 + battery(6), 165);
+	ami.model = AMI_A500;
+	ami.startTime = 0;
+	amiPower(&ami);
+	frames(1);
+}
+
 static void eventCounts(void) {
 	amiPower(&ami);
 	frames(2);
@@ -695,6 +727,7 @@ int main(void) {
 	spriteControl();
 	serial();
 	ecs();
+	batteryClock();
 	eventCounts();
 	motorLine();
 	ami.unexpanded = true;

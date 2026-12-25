@@ -9,6 +9,7 @@
 #include "chips.h"
 #include "cia.h"
 #include "disk.h"
+#include "msm6242.h"
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -57,6 +58,7 @@ struct Ami {
 	struct ArqDisk* disks[AMI_DRIVES];
 	int drives;                  // how many are plugged in
 	bool unexpanded;             // without the slow memory, for the games it upsets; set before power
+	int64_t startTime;           // the battery clock's at power: seconds since 2000 began, where the player is
 	struct AmiInput input;       // set before each frame
 
 	// What a save state holds. Nothing in it points outside.
@@ -70,6 +72,8 @@ struct Ami {
 		uint8_t busDma;          // and whether DMA put it there
 		struct AmiChips chips;
 		struct Cia cia[2];
+		struct Msm6242 battery;  // the clock with a battery, and when it was last run
+		uint64_t batteryAt;
 		uint8_t written[AMI_WRITTEN_MOST * 2];   // what's being written to a disk, put on its track in one piece
 	} m;
 	uint8_t chip[AMI_CHIP_MOST], slow[AMI_SLOW_MOST];
@@ -87,6 +91,7 @@ uint32_t amiRomCrc(const uint8_t* data, size_t size);
 // Puts a disk in a drive (NULL takes it out). It stays the caller's, to close once it's out.
 void amiInsert(struct Ami* ami, int drive, struct ArqDisk* disk);
 void amiPower(struct Ami* ami);
+void amiReset(struct Ami* ami);   // the same, but the battery clock goes on
 void amiRunFrame(struct Ami* ami);
 double amiClockHz(const struct Ami* ami);
 double amiFps(const struct Ami* ami);
