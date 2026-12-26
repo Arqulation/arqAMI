@@ -695,6 +695,111 @@ static uint8_t eepromTake(bool more) {
 static void eepromStart(void) { eepromLines(0, 1), eepromLines(1, 1), eepromLines(1, 0), eepromLines(0, 0); }
 static void eepromStop(void) { eepromLines(0, 0), eepromLines(1, 0), eepromLines(1, 1); }
 
+// The CDTV's board, once the system has given it a place
+enum { BOARD = 0xE90000 };
+static uint8_t boardByte(uint32_t reg) { return (uint8_t) amiRead(&ami, BOARD + (reg & ~1u), !(reg & 1), reg & 1); }
+static void boardPut(uint32_t reg, uint8_t v) { amiWrite(&ami, BOARD + (reg & ~1u), (uint16_t) (v << 8 | v), !(reg & 1), reg & 1); }
+static bool boardWaits(uint8_t line) {   // for one of the drive's lines
+	for (int i = 0; i < 100; i++) {
+		if (boardByte(0xBF) & line) {
+			return true;
+		}
+		amiRunFrame(&ami);
+	}
+	return false;
+}
+static void driveSay(const uint8_t* command, unsigned size) {
+	for (unsigned i = 0; i < size; i++) {
+		boardPut(0xA1, command[i]);
+	}
+}
+static bool driveHear(uint8_t* answer, unsigned size) {
+	for (unsigned i = 0; i < size; i++) {
+		uint8_t seen = 0;
+		for (int k = 0; k < 100 && !(seen & 8); k++) {
+			seen = boardByte(0xBF);
+			if (!(seen & 8)) {
+				amiRunFrame(&ami);
+			}
+		}
+		if (!(seen & 8)) {
+			return false;
+		}
+		answer[i] = boardByte(0xA1);
+	}
+	return true;
+}
+
+static void cdtv(void) {
+	static struct AmiDisc disc = { .toc = { .first_track = 1, .last_track = 2 }, .read = testSector };
+	disc.toc.tracks[1] = (struct TocTrack) { 1, 4, 0, true };
+	disc.toc.tracks[2] = (struct TocTrack) { 1, 0, 1000, true };
+	disc.toc.tracks[100] = (struct TocTrack) { 1, 0, 1020, true };
+	ami.model = AMI_CDTV;
+	amiPower(&ami);
+	amiDisc(&ami, &disc);
+	check("the board's kind", amiRead(&ami, 0xE80000, 1, 1) >> 12 << 4 | amiRead(&ami, 0xE80002, 1, 1) >> 12, 0xC1);
+	check("its product, the other way round", amiRead(&ami, 0xE80006, 1, 1) >> 12, 3 ^ 15);
+	amiWrite(&ami, 0xE8004A, 0x9000, 1, 0);
+	amiWrite(&ami, 0xE80048, 0xE000, 1, 0);
+	check("gone from there once it has a place", amiRead(&ami, 0xE80000, 1, 1), 0xFFFF);
+	uint8_t p[16] = { 0 };
+	boardPut(0xB9, 0xFF), boardPut(0xBB, 0x2E), boardPut(0xBD, 0xF1), boardPut(0xB5, 0);
+	driveSay((uint8_t[]) { 0x81 }, 1);
+	check("a disc, and it's ready", driveHear(p, 1) ? p[0] : 0, 0x61);
+	driveSay((uint8_t[]) { 0x89, 0, 0, 0, 0, 0, 0 }, 7);
+	check("the disc's tracks", driveHear(p, 5) && p[0] == 1 && p[1] == 2, 1);
+	check("and where they end", p[2] << 16 | p[3] << 8 | p[4], 0x000F2D);
+	driveSay((uint8_t[]) { 0x8A, 0, 2, 0, 0, 0, 0 }, 7);
+	check("a track", driveHear(p, 8) && p[1] == 0x10 && p[2] == 2, 1);
+	check("and its sector", p[5] << 16 | p[6] << 8 | p[7], 1000);
+	// A sector to memory
+	driveSay((uint8_t[]) { 0x84, 2, 8, 0, 0, 15, 0 }, 7);
+	check("a command that's done says so", boardWaits(4), 1);
+	driveSay((uint8_t[]) { 0x02, 0, 0, 20, 0, 1, 0 }, 7);
+	memset(ami.chip + 0x20000, 0, 4096);
+	amiWrite(&ami, BOARD + 0x80, 0, 1, 1), amiWrite(&ami, BOARD + 0x82, 1024, 1, 1);
+	amiWrite(&ami, BOARD + 0x84, 2, 1, 1), amiWrite(&ami, BOARD + 0x86, 0, 1, 1);
+	boardPut(0xB3, 1), boardPut(0x43, 0x90);
+	amiWrite(&ami, BOARD + 0xE0, 0, 1, 1);
+	for (int i = 0; i < 100 && (boardByte(0x41) & 0x30) != 0x30; i++) {
+		amiRunFrame(&ami);
+	}
+	check("DMA's end", boardByte(0x41) & 0x30, 0x30);
+	uint8_t raw[CD_SECTOR];
+	testSector(NULL, 20, raw, NULL);
+	check("what's read", memcmp(ami.chip + 0x20000, raw + (raw[15] == 2 ? 24 : 16), 2048), 0);
+	check("and no more", ami.chip[0x20800], 0);
+	amiWrite(&ami, BOARD + 0xE4, 0, 1, 1);
+	check("its interrupt let go", boardByte(0x41) & 0x30, 0);
+	// Its sound
+	boardPut(0xB3, 3);
+	for (int i = 0; i < 16; i++) {
+		uint8_t const bit = 0x3FF0 >> i & 1 ? 0x20 : 0;
+		boardPut(0xB3, bit | 3), boardPut(0xB3, bit | 0x43);
+	}
+	boardPut(0xB3, 3), boardPut(0xB3, 0x83);
+	check("the loudest", (uint64_t) cdtvVolume(&ami), 256);
+	driveSay((uint8_t[]) { 0x0B, 2, 1, 3, 1, 0, 0 }, 7);
+	bool heard = false, played = false;
+	for (int i = 0; i < 100; i++) {
+		amiRunFrame(&ami);
+		played |= ami.m.akiko.playing;
+		for (int k = 0; k < ami.soundFrames * 2; k++) {
+			heard |= ami.samples[k] != 0;
+		}
+	}
+	check("a track plays", played && heard, 1);
+	check("and stops at its end", ami.m.akiko.playing, 0);
+	driveSay((uint8_t[]) { 0x87, 2, 0, 0, 0, 0, 0 }, 7);
+	check("as it says", driveHear(p, 13) ? p[0] : 0, 0x13);
+	// The memory with a battery
+	amiWrite(&ami, 0xDC8010, 0x1234, 1, 1);
+	amiReset(&ami);
+	check("kept through a reset", amiRead(&ami, 0xDC8010, 1, 1), 0x1234);
+	amiDisc(&ami, NULL);
+}
+
 static void cd32(void) {
 	static struct AmiDisc disc = { .toc = { .first_track = 1, .last_track = 2 }, .read = testSector };
 	disc.toc.tracks[1] = (struct TocTrack) { 1, 4, 0, true };
@@ -1305,6 +1410,7 @@ int main(void) {
 	ecs();
 	aga();
 	cd32();
+	cdtv();
 	batteryClock();
 	eventCounts();
 	motorLine();

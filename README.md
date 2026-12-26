@@ -2,15 +2,16 @@
 
 An emulator of the Commodore Amiga, for ARM and x86 handhelds and desktops: a libretro core and a standalone
 app. One core for every Amiga, with the machine as a setting. The Amiga 500, 500+, 600 and 1200 run games
-from floppy disks (.adf, .ipf) the 600 and 1200 hard-disk games (.lha), and the CD32 its CDs (.chd, .cue, .iso, .ccd, .mds); the CDTV is to
-come (`docs/ROADMAP.md`).
+from floppy disks (.adf, .ipf), the 600 and 1200 hard-disk games (.lha), and the CDTV and
+CD32 their CDs (.chd, .cue, .iso, .ccd, .mds).
 
 ## System ROMs
 
 It needs the machine's Kickstart in the system folder. The file is known by its contents, so its name
 doesn't matter; `kick34005.A500` is the usual one for the Amiga 500's Kickstart 1.3, `kick37175.A500`
 for the 500+'s 2.04, `kick37350.A600` for the 600's 2.05 and `kick40068.A1200` for the 1200's 3.1.
-The CD32 has two: `kick40060.CD32` and its extended ROM, `kick40060.CD32.ext`.
+The CD32 has two: `kick40060.CD32` and its extended ROM, `kick40060.CD32.ext`. So has the CDTV:
+`kick34005.A500`, the Amiga 500's, and `kick34005.CDTV`.
 
 ## Hard-disk games
 
@@ -26,8 +27,9 @@ What a game writes is kept in the save folder as `<game>.hdsaves`. The archive i
 
 ## CDs
 
-A CD image starts on the CD32 by itself, and so does an .m3u list of them, whose discs the frontend's disk control
-changes. The console's own saved memory is kept as the game's .srm. Its pad has seven buttons: A is the red one,
+A CD image starts on the CD32 by itself, or on the CDTV if the disc was made for it, and so does an .m3u list of them,
+whose discs the frontend's disk control changes. To run a disc on the other one, choose it as the machine. Their own
+saved memory is kept as the game's .srm. The CD32's pad has seven buttons: A is the red one,
 B blue, X yellow, Y green, L and R the shoulders and Start is play.
 
 ## Building

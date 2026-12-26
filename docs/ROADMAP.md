@@ -64,7 +64,8 @@ every game of its kind starts and answers input.
 - [x] Akiko: its chunky-to-planar register, the CD drive and the saved memory, as the machine's own ROM uses them.
   How long the drive takes to seek and to answer, and how loud its sound is beside Paula's, are guesses
 - [x] The CD32's pads
-- [ ] The CDTV's DMAC, drive and extended ROM
+- [x] The CDTV's DMAC, drive, kept memory and extended ROM, as its own driver uses them, with the same guesses
+- [ ] The CDTV's memory cards
 - [x] CD images and CD audio (Arqulators, `disc/`)
 
 ## How the hardware is decided

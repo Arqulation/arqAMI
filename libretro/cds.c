@@ -112,6 +112,8 @@ bool cdsOpen(retro_environment_t environment, struct Ami* ami, const char* path)
 	return true;
 }
 
+bool cdsForCdtv(void) { return cdForCdtv(&disc); }
+
 void cdsClose(void) {
 	if (machine) {
 		amiDisc(machine, NULL);

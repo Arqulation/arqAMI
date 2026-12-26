@@ -20,8 +20,9 @@ set(APP_EXTENSIONS adf ipf cue chd ccd iso mds zip 7z)
 set(APP_ARCHIVED adf ipf)
 # The systems: each one's key (its folder setting is <key>_folder), name, and the folder names it's
 # found by in the Games folder (its key and these, any case).
-set(APP_SYSTEMS amiga cd32)
+set(APP_SYSTEMS amiga cdtv cd32)
 set(APP_SYSTEM_amiga "Amiga" amiga500 "commodore amiga" "commodore - amiga")
+set(APP_SYSTEM_cdtv "Amiga CDTV" amigacdtv "commodore amiga cdtv" "commodore - amiga cdtv")
 set(APP_SYSTEM_cd32 "Amiga CD32" amigacd32 "commodore amiga cd32" "commodore - amiga cd32")
 # The keyboard's default keys, as SDL names them (NONE for none), in libretro's order: B, Y, Select,
 # Start, Up, Down, Left, Right, A, X, L, R, L2, R2, L3, R3. The keyboard is the Amiga's own.

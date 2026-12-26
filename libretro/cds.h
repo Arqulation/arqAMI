@@ -15,6 +15,7 @@
 bool cdsIs(const char* path);
 // Opens the first and puts it in the machine, which may not have power yet
 bool cdsOpen(retro_environment_t environment, struct Ami* ami, const char* path);
+bool cdsForCdtv(void);   // whether what it opened is a disc for that machine
 void cdsClose(void);
 
 #endif

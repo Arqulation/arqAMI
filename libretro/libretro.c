@@ -43,7 +43,7 @@ static uint32_t shown[AMI_WIDTH * AMI_HEIGHT];   // the picture with the keyboar
 // The keys, by the raw codes the keyboard sends
 static const struct KeysName keyNames[] = {
 	{ "Space", 0x40 }, { "Return", 0x44 }, { "Esc", 0x45 }, { "Tab", 0x42 }, { "Backspace", 0x41 },
-	{ "Delete", 0x46 }, { "Help", 0x5F }, { "Left Shift", 0x60 }, { "Right Shift", 0x61 }, { "Ctrl", 0x63 },
+	{ "Delete", 0x46 }, { "Help", 0x5F }, { "CDTV Stop", 0x72 }, { "CDTV Play/Pause", 0x73 }, { "CDTV Back", 0x74 }, { "CDTV Forward", 0x75 }, { "Left Shift", 0x60 }, { "Right Shift", 0x61 }, { "Ctrl", 0x63 },
 	{ "Left Alt", 0x64 }, { "Right Alt", 0x65 }, { "Left Amiga", 0x66 }, { "Right Amiga", 0x67 },
 	{ "Cursor Up", 0x4C }, { "Cursor Down", 0x4D }, { "Cursor Left", 0x4F }, { "Cursor Right", 0x4E },
 	{ "F1", 0x50 }, { "F2", 0x51 }, { "F3", 0x52 }, { "F4", 0x53 }, { "F5", 0x54 }, { "F6", 0x55 },
@@ -63,10 +63,10 @@ static const struct KeysName keyNames[] = {
 
 static struct retro_core_option_v2_definition optionDefinitions[] = {
 	{ "arq_ami_model", "Machine", NULL,
-		"The Amiga 500 runs most floppy games. Hard-disk games (.lha) always have the 1200, or the 600 if that's chosen, and CDs the CD32. The 500+ and the 600 have more of their memory where the chips reach it, "
+		"The Amiga 500 runs most floppy games. Hard-disk games (.lha) always have the 1200, or the 600 if that's chosen, and CDs the CD32 or, if they're made for it, the CDTV. The 500+ and the 600 have more of their memory where the chips reach it, "
 		"and a newer Kickstart that some older games don't start with. The 1200 is for games marked AGA or A1200. "
 		"Applies when a game is loaded.",
-		NULL, "system", { { "a500", "Amiga 500" }, { "a500plus", "Amiga 500+" }, { "a600", "Amiga 600" }, { "a1200", "Amiga 1200" }, { "cd32", "Amiga CD32" }, { NULL, NULL } }, "a500" },
+		NULL, "system", { { "a500", "Amiga 500" }, { "a500plus", "Amiga 500+" }, { "a600", "Amiga 600" }, { "a1200", "Amiga 1200" }, { "cdtv", "Amiga CDTV" }, { "cd32", "Amiga CD32" }, { NULL, NULL } }, "a500" },
 	{ "arq_ami_region", "Region", NULL,
 		"PAL: 50 frames a second, as most Amigas and their games are. NTSC: 60. A hard-disk game that asks for one gets it. Applies on Restart.",
 		NULL, "system", { { "pal", "PAL (50 Hz)" }, { "ntsc", "NTSC (60 Hz)" }, { NULL, NULL } }, "pal" },
@@ -471,6 +471,7 @@ static const char* const romNames[AMI_MODELS] = {
 	[AMI_A500PLUS] = "Kickstart 2.04 (kick37175.A500)",
 	[AMI_A600] = "Kickstart 2.05 (kick37350.A600)",
 	[AMI_A1200] = "Kickstart 3.1 (kick40068.A1200)",
+	[AMI_CDTV] = "Kickstart 1.3 (kick34005.A500)",
 	[AMI_CD32] = "Kickstart 3.1 (kick40060.CD32)",
 };
 
@@ -487,7 +488,7 @@ typedef bool (*UseRom)(const char* path, uint32_t crc);
 static bool findRom(const uint32_t* first, UseRom use) {
 	// The usual names first, which saves reading the whole folder
 	static const char* const names[] = { "kick34005.A500", "kick33180.A500", "kick13.rom", "kick37175.A500", "kick40063.A600", "kick37350.A600",
-		"kick40068.A1200", "kick39106.A1200", "kick40060.CD32", "kick40060.CD32.ext" };
+		"kick40068.A1200", "kick39106.A1200", "kick40060.CD32", "kick40060.CD32.ext", "kick34005.CDTV" };
 	const char* folder = NULL;
 	if (!environ_cb(RETRO_ENVIRONMENT_GET_SYSTEM_DIRECTORY, &folder) || !folder) {
 		return false;
@@ -685,30 +686,34 @@ bool retro_load_game(const struct retro_game_info* game) {
 	chooseModel();
 	bool const cd = game && game->path && cdsIs(game->path);
 	bool const hard = game && game->path && arqHasExtension(game->path, "lha");
-	ami.model = hard && ami.model != AMI_A600 ? AMI_A1200 : cd ? AMI_CD32 : ami.model;
-	ami.model = game && !cd && ami.model == AMI_CD32 ? AMI_A1200 : ami.model;   // (it has no floppy drive)
+	bool const chosen = ami.model == AMI_CDTV || ami.model == AMI_CD32;
+	if (cd && !cdsOpen(environ_cb, &ami, game->path)) {
+		arqLoadError(environ_cb, logger, "arqAMI", "the disc can't be read");
+		return false;
+	}
+	ami.model = hard && ami.model != AMI_A600 ? AMI_A1200 : cd && !chosen ? cdsForCdtv() ? AMI_CDTV : AMI_CD32 : ami.model;
+	// (Those with a CD have no floppy drive)
+	ami.model = game && !cd && ami.model == AMI_CD32 ? AMI_A1200 : game && !cd && ami.model == AMI_CDTV ? AMI_A500 : ami.model;
 	const char* const fast = optionValue(environ_cb, "arq_ami_fast");
 	ami.fastSize = !fast || !strcmp(fast, "auto") ? (hard ? 8u << 20 : 0) : (uint32_t) atoi(fast) << 20;
 	ami.drives = drives();
 	ami.unexpanded = optionIs(environ_cb, "arq_ami_expansion", "disabled");
 	if (!findRom(amiModels[ami.model].roms, useRom)) {
 		arqLoadError(environ_cb, logger, "arqAMI", "the %s's %s isn't in the system folder", amiModels[ami.model].name, romNames[ami.model]);
+		cdsClose();
 		return false;
 	}
 	if (amiModels[ami.model].extended && !findRom((uint32_t[]) { amiModels[ami.model].extended, 0 }, useExtended)) {
-		arqLoadError(environ_cb, logger, "arqAMI", "the %s's extended ROM (kick40060.CD32.ext) isn't in the system folder", amiModels[ami.model].name);
+		arqLoadError(environ_cb, logger, "arqAMI", "the %s's extended ROM (%s) isn't in the system folder", amiModels[ami.model].name,
+			ami.model == AMI_CDTV ? "kick34005.CDTV" : "kick40060.CD32.ext");
+		cdsClose();
 		return false;
 	}
-	if (cd) {
-		if (!cdsOpen(environ_cb, &ami, game->path)) {
-			arqLoadError(environ_cb, logger, "arqAMI", "the disc can't be read");
-			return false;
-		}
-	} else if (hard) {
+	if (hard) {
 		if (!hardOpen(game)) {
 			return false;
 		}
-	} else if (game) {
+	} else if (game && !cd) {
 		struct DisksGame const how = { .extensions = DISK_EXTENSIONS, .cylinders = ARQ_DISK_CYLINDERS, .heads = 2, .insert = putDisk,
 			.blank = blankDisk(), .blankSize = BLANK_SIZE,
 			.more = (unsigned) ami.drives - 1, .insertMore = putMore };
@@ -781,11 +786,11 @@ void retro_cheat_set(unsigned index, bool enabled, const char* code) {
 	(void) index, (void) enabled, (void) code;
 }
 
-// (The CD32's own memory for its games' saves)
-static bool saves(unsigned id) { return loaded && ami.model == AMI_CD32 && id == RETRO_MEMORY_SAVE_RAM; }
+// (The CD32's own memory for its games' saves, and the CDTV's)
+static bool saves(unsigned id) { return loaded && (ami.model == AMI_CD32 || ami.model == AMI_CDTV) && id == RETRO_MEMORY_SAVE_RAM; }
 void* retro_get_memory_data(unsigned id) {
-	return saves(id) ? ami.m.akiko.nvram : loaded && id == RETRO_MEMORY_SYSTEM_RAM ? ami.chip : NULL;
+	return saves(id) ? ami.model == AMI_CDTV ? ami.m.cdtv.kept : ami.m.akiko.nvram : loaded && id == RETRO_MEMORY_SYSTEM_RAM ? ami.chip : NULL;
 }
 size_t retro_get_memory_size(unsigned id) {
-	return saves(id) ? AKIKO_NVRAM : loaded && id == RETRO_MEMORY_SYSTEM_RAM ? amiModels[ami.model].chipSize : 0;
+	return saves(id) ? ami.model == AMI_CDTV ? CDTV_KEPT : AKIKO_NVRAM : loaded && id == RETRO_MEMORY_SYSTEM_RAM ? amiModels[ami.model].chipSize : 0;
 }
