@@ -10,7 +10,7 @@
 //   BARE=1      without the memory expansion
 //   FAST=8      megabytes of memory on an expansion board
 //   WHD=file    a hard-disk game's .lha, with SYSTEM=folder for WHDLoad and SAVES=file for the files it changes
-//   CD=image    a disc for the CD32, with EXTENDED=file for its other ROM
+//   CD=image    a disc for the CD32, or the CDTV, with EXTENDED=file for its other ROM; CDAT=frame puts it in then
 //   HARD=file   the hard disk's sectors, for the A600 and A1200
 //   FRAMES=1    a line a frame: its number, its picture's CRC-32 and the PC
 //   INPUT="300+k40 310-k40 400+b16"  what is pressed and let go, and at which frame: a key (its raw code in
@@ -179,7 +179,7 @@ int main(int argc, char** argv) {
 			printf("bad disc\n");
 			return 1;
 		}
-		amiDisc(&ami, disc.with ? &disc : NULL);
+		amiDisc(&ami, disc.with && !getenv("CDAT") ? &disc : NULL);
 	}
 	bool const eachFrame = getenv("FRAMES") != NULL, states = getenv("STATES") != NULL, unhashed = getenv("NOHASH") != NULL;
 	amiPower(&ami);
@@ -191,6 +191,9 @@ int main(int argc, char** argv) {
 	int worst = 0, over = 0;
 	for (int frame = 0; frame < frames; frame++) {
 		giveInput(getenv("INPUT"), frame);
+		if (getenv("CDAT") && frame == atoi(getenv("CDAT"))) {
+			amiDisc(&ami, &disc);
+		}
 		if (states && frame % 10 == 9) {
 			amiSaveState(&ami, state);
 			memset(&ami.m, 0xA5, sizeof(ami.m));

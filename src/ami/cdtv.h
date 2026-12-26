@@ -16,6 +16,7 @@ enum { CDTV_BUFFER = 2352, CDTV_KEPT = 0x8000 };
 struct AmiCdtv {
 	uint64_t answerAt, doneAt;       // when the drive's next byte is there, and when it's done what it was told (0: it is)
 	uint64_t sectorAt, frameAt;      // when the head is past the next sector, and the next pulse, 75 a second
+	uint64_t foundAt;                // when it has found the disc that was put in, 0 once it has
 	uint64_t dmaAt;                  // when the controller moves what's there, 0 for not
 	uint32_t count, address;         // the controller's: words left, and where they go
 	int32_t at, end;                 // the drive's: the sector it's at, and the one it stops before

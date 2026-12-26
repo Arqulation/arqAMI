@@ -746,6 +746,11 @@ static void cdtv(void) {
 	uint8_t p[16] = { 0 };
 	boardPut(0xB9, 0xFF), boardPut(0xBB, 0x2E), boardPut(0xBD, 0xF1), boardPut(0xB5, 0);
 	driveSay((uint8_t[]) { 0x81 }, 1);
+	check("no disc before the drive has found it", driveHear(p, 1) ? p[0] : 0, 0x01);
+	for (int i = 0; i < 500 && ami.m.cdtv.foundAt; i++) {
+		amiRunFrame(&ami);
+	}
+	driveSay((uint8_t[]) { 0x81 }, 1);
 	check("a disc, and it's ready", driveHear(p, 1) ? p[0] : 0, 0x61);
 	driveSay((uint8_t[]) { 0x89, 0, 0, 0, 0, 0, 0 }, 7);
 	check("the disc's tracks", driveHear(p, 5) && p[0] == 1 && p[1] == 2, 1);

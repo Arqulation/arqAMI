@@ -21,7 +21,10 @@ static uint32_t colorHz(const struct Ami* a) { return a->ntsc ? 3579545 : 354689
 static uint32_t byteClocks(const struct Ami* a) { return colorHz(a) / 10000; }
 static uint32_t doneClocks(const struct Ami* a) { return colorHz(a) / 1000; }
 
-static int32_t leadOut(const struct Ami* a) { return a->disc ? (int32_t) a->disc->toc.tracks[100].lba : 0; }
+// The disc, once the drive has it turning and has read what's on it
+static bool found(const struct Ami* a) { return a->disc && !a->m.cdtv.foundAt; }
+
+static int32_t leadOut(const struct Ami* a) { return found(a) ? (int32_t) a->disc->toc.tracks[100].lba : 0; }
 
 bool cdtvAsks(const struct Ami* a) {
 	const struct AmiCdtv* const t = &a->m.cdtv;
@@ -42,7 +45,7 @@ static void quiet(struct Ami* a) {
 static uint8_t condition(const struct Ami* a) {
 	const struct AmiCdtv* const t = &a->m.cdtv;
 	return (uint8_t) ((t->doneAt ? 0 : NOW_READY) | (t->state >= CD_PLAYING ? NOW_PLAYING : 0) | (t->failed ? NOW_FAILED : 0) |
-		(a->disc && t->state != CD_STOPPED ? NOW_TURNING : 0) | (a->disc ? NOW_DISC : 0));
+		(found(a) && t->state != CD_STOPPED ? NOW_TURNING : 0) | (found(a) ? NOW_DISC : 0));
 }
 
 static void answer(struct Ami* a, const uint8_t* data, unsigned size) {
@@ -78,7 +81,7 @@ static int trackAt(const struct Ami* a, int32_t lba) {
 static void answerPlace(struct Ami* a, bool msf) {
 	const struct AmiCdtv* const t = &a->m.cdtv;
 	uint8_t p[13] = { t->state == CD_PLAYING ? PLAY_ON : t->state == CD_PAUSED ? PLAY_PAUSED : t->ended };
-	if (a->disc) {
+	if (found(a)) {
 		int32_t const at = a->m.akiko.playing ? a->m.akiko.heard : t->at;
 		int const track = trackAt(a, at);
 		const struct TocTrack* const q = &a->disc->toc.tracks[track];
@@ -95,7 +98,7 @@ static void answerPlace(struct Ami* a, bool msf) {
 
 static void answerTrack(struct Ami* a, bool msf, unsigned track) {
 	uint8_t p[8] = { 0 };
-	const struct Toc* const toc = a->disc ? &a->disc->toc : NULL;
+	const struct Toc* const toc = found(a) ? &a->disc->toc : NULL;
 	if (toc && track >= toc->first_track && track <= toc->last_track) {
 		p[1] = (uint8_t) (0x10 | (toc->tracks[track].control & 15));
 		p[2] = (uint8_t) track;
@@ -106,7 +109,7 @@ static void answerTrack(struct Ami* a, bool msf, unsigned track) {
 
 static void answerDisc(struct Ami* a) {
 	uint8_t p[5] = { 0 };
-	if (a->disc) {
+	if (found(a)) {
 		p[0] = a->disc->toc.first_track, p[1] = a->disc->toc.last_track;
 		place(p + 2, leadOut(a), true);
 	}
@@ -161,7 +164,7 @@ static void obey(struct Ami* a) {
 	}
 	t->doneAt = a->m.chips.clock + doneClocks(a);
 	t->failed = 0;
-	if (!a->disc && which < 0x10 && which != 5) {
+	if (!found(a) && which < 0x10 && which != 5) {
 		t->failed = 1;
 		return;
 	}
@@ -302,6 +305,7 @@ uint64_t cdtvNext(const struct Ami* a) {
 	next = t->answerAt ? sooner(next, t->answerAt) : next;
 	next = t->doneAt ? sooner(next, t->doneAt) : next;
 	next = t->dmaAt ? sooner(next, t->dmaAt) : next;
+	next = t->foundAt ? sooner(next, t->foundAt) : next;
 	return t->state == CD_READING || t->state == CD_PLAYING ? sooner(next, t->sectorAt) : next;
 }
 
@@ -320,6 +324,11 @@ void cdtvRun(struct Ami* a) {
 		t->answerThere = 1;
 		t->latch |= LINE_BYTE;
 	}
+	if (t->foundAt && t->foundAt <= now) {
+		t->foundAt = 0;
+		t->state = CD_IDLE;
+		t->latch |= LINE_CHANGED;
+	}
 	if (t->doneAt && t->doneAt <= now) {
 		t->doneAt = 0;
 		t->latch |= LINE_CHANGED;
@@ -333,10 +342,19 @@ void cdtvRun(struct Ami* a) {
 	}
 }
 
+// The drive looks for a disc. (How long that takes isn't known: 4 seconds is a guess. It matters at power-on: with the
+// disc there within 2.5 seconds the machine skips its own opening pictures, and then has less memory in one piece than
+// some discs' programs need; from 3 seconds on it's right)
+static void look(struct Ami* a) {
+	struct AmiCdtv* const t = &a->m.cdtv;
+	t->state = CD_STOPPED;
+	t->foundAt = a->disc ? a->m.chips.clock + (uint64_t) colorHz(a) * 4 : 0;
+}
+
 void cdtvDisc(struct Ami* a) {
 	struct AmiCdtv* const t = &a->m.cdtv;
 	quiet(a);
-	t->state = a->disc ? CD_IDLE : CD_STOPPED;
+	look(a);
 	t->ended = PLAY_NONE;
 	t->at = 0;
 	t->held = t->given = 0;
@@ -469,7 +487,7 @@ void cdtvWrite(struct Ami* a, uint32_t address, uint16_t data, bool upper, bool 
 			t->control = (uint8_t) data;
 			if (data & CONTROL_RESET) {
 				quiet(a);
-				t->state = a->disc ? CD_IDLE : CD_STOPPED;
+				t->state = found(a) ? CD_IDLE : CD_STOPPED;
 				t->commandSize = 0;
 				t->answerAt = t->doneAt = t->held = t->given = t->answerThere = 0;
 			}
@@ -509,15 +527,15 @@ void cdtvReset(struct Ami* a) {
 	memset(t, 0, offsetof(struct AmiCdtv, kept));
 	t->size = 2048;
 	t->frameAt = a->m.chips.clock + colorHz(a) / 75;
-	t->state = a->disc ? CD_IDLE : CD_STOPPED;
+	look(a);
 	t->ended = PLAY_NONE;
 }
 
 void cdtvLoaded(struct Ami* a) {
 	struct AmiCdtv* const t = &a->m.cdtv;
-	uint64_t const now = a->m.chips.clock, most = (uint64_t) colorHz(a) * 4;
-	uint64_t* const times[] = { &t->answerAt, &t->doneAt, &t->sectorAt, &t->frameAt, &t->dmaAt };
-	for (unsigned i = 0; i < 5; i++) {
+	uint64_t const now = a->m.chips.clock, most = (uint64_t) colorHz(a) * 10;
+	uint64_t* const times[] = { &t->answerAt, &t->doneAt, &t->sectorAt, &t->frameAt, &t->dmaAt, &t->foundAt };
+	for (unsigned i = 0; i < 6; i++) {
 		*times[i] = *times[i] && (*times[i] > now + most || *times[i] + most < now) ? now : *times[i];
 	}
 	t->frameAt = t->frameAt ? t->frameAt : now;
@@ -526,7 +544,8 @@ void cdtvLoaded(struct Ami* a) {
 	t->given = t->given > t->held ? t->held : t->given;
 	t->commandSize = t->commandSize > 6 ? 0 : t->commandSize;
 	t->answerSize = t->answerSize > 16 ? 0 : t->answerSize;
-	t->state = t->state > CD_PAUSED || !a->disc ? CD_STOPPED : t->state;
+	t->foundAt = a->disc ? t->foundAt : 0;
+	t->state = t->state > CD_PAUSED || !found(a) ? CD_STOPPED : t->state;
 	t->at = t->at < -150 || t->at > leadOut(a) ? 0 : t->at;
 	t->end = t->end > leadOut(a) ? leadOut(a) : t->end;
 }
