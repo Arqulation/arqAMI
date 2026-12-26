@@ -449,7 +449,7 @@ void retro_run(void) {
 static bool useExtended(const char* path, uint32_t crc) {
 	size_t size = 0;
 	uint8_t* const data = arqReadFile(path, &size);
-	bool const good = data && size == AMI_ROM_SIZE && amiRomCrc(data, size) == crc && amiSetExtended(&ami, data, size);
+	bool const good = data && (size == AMI_ROM_SIZE || size == AMI_ROM_SIZE / 2) && amiRomCrc(data, size) == crc && amiSetExtended(&ami, data, size);
 	free(data);
 	return good;
 }
