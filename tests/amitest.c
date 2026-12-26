@@ -793,6 +793,15 @@ static void cd32(void) {
 	check("it's heard", loudest, 0x1000 * 3 / 4);
 	check("with its subcode", akikoRead(&ami, 4) >> 31, 1);
 	check("and told of at its end", cdHear(p, 3) && p[0] == 4 && !(p[1] & 0x78), 1);
+	// Another driver takes over
+	akikoPut(0x1C, 0, 0xFF00FF);
+	akikoPut(0x14, TALK, 0xFFFFFFFF);
+	check("a new place to talk, from its start", akikoRead(&ami, 0x18) & 0xFFFF00, 0);
+	cdSent = cdSeen = 0;
+	ami.chip[TALK + 0x200] = 0;
+	frames(1);
+	cdSay((uint8_t[]) { 0x17 }, 1);
+	check("and nothing from before goes to the drive", cdHear(p, 21) && p[0] == 0x17, 1);
 	// The pads
 	ami.input.pads = true;
 	ami.input.lines[1] = AMI_FIRE;

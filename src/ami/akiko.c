@@ -467,7 +467,13 @@ void akikoWrite(struct Ami* a, uint32_t reg, uint32_t data, uint32_t mask) {
 	switch (reg & 0x3C) {
 	case 0x08: put(&k->enable, data, mask); break;
 	case 0x10: put(&k->data, data, mask); break;
-	case 0x14: put(&k->commands, data, mask); break;
+	case 0x14:
+		// (Its positions go back to the start, by what a driver does: cd.device, and one of a game's own that takes over
+		// from it, put $1D at 0, then write this, and only then read where the positions are to go on from there. If
+		// they weren't 0, bytes from before would go to the drive meanwhile)
+		put(&k->commands, data, mask);
+		k->sent = k->sendTo = k->answered = 0;
+		break;
 	case 0x18:
 		if (mask >> 24) {
 			k->status &= ~ASK_SUBCODE;

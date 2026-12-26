@@ -61,9 +61,11 @@ every game of its kind starts and answers input.
 
 ## 4. CD32 and CDTV
 
-- [ ] Akiko: its chunky-to-planar register, the CD drive and the saved memory
+- [x] Akiko: its chunky-to-planar register, the CD drive and the saved memory, as the machine's own ROM uses them.
+  How long the drive takes to seek and to answer, and how loud its sound is beside Paula's, are guesses
+- [x] The CD32's pads
 - [ ] The CDTV's DMAC, drive and extended ROM
-- [ ] CD images and CD audio (Arqulators, `disc/`)
+- [x] CD images and CD audio (Arqulators, `disc/`)
 
 ## How the hardware is decided
 
