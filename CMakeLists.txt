@@ -52,7 +52,7 @@ add_test(NAME ami COMMAND amitest)
 
 # The libretro core, with Arqulators' libretro pieces (core options, files) and RetroArch's archive reading
 # for games in a .zip or .7z
-add_library(arq_ami_libretro SHARED libretro/libretro.c libretro/cds.c)
+add_library(arq_ami_libretro SHARED libretro/libretro.c libretro/cds.c libretro/programs.c)
 if(ANDROID)
 	set_target_properties(arq_ami_libretro PROPERTIES OUTPUT_NAME arq_ami_libretro_android)
 endif()
@@ -64,7 +64,7 @@ target_link_options(arq_ami_libretro PRIVATE -Wl,--version-script=${ARQULATORS_L
 option(ARQ_AMI_APP "Build arq_ami, the standalone SDL2 app" OFF)
 if(ARQ_AMI_APP)
 	arqulators_app(arq_ami-app DESCRIPTOR ${CMAKE_CURRENT_SOURCE_DIR}/app.cmake
-		SOURCES libretro/libretro.c libretro/cds.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro
+		SOURCES libretro/libretro.c libretro/cds.c libretro/programs.c app/hooks.c INCLUDES ${CMAKE_CURRENT_SOURCE_DIR}/libretro
 		LIBS arq_ami arqulators-disks arqulators-libretro)
 endif()
 

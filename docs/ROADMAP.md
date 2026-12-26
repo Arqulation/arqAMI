@@ -56,7 +56,7 @@ every game of its kind starts and answers input.
       driver. WHDLoad itself is read from the system folder and never shipped
 - [x] A game's own options, from its icon
 - [x] What a game writes, in the save states and kept with the saves
-- [ ] An archive's other programs, such as a game's separate setup
+- [x] An archive's other programs, such as a game's separate setup, in the frontend's disk control
 - [ ] More than 8 MB of memory, which the largest installs ask for
 
 ## 4. CD32 and CDTV

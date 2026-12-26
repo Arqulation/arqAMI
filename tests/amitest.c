@@ -1297,6 +1297,42 @@ static void hardGames(void) {
 	whdFree(&g);
 	newer = false;
 
+	// An archive with an intro, the game and its setup: the game first, one disk for all, and another one chosen
+	static uint8_t icons[3][300];
+	static const char* const named[] = { "Intro.info", "GameSetup.info", "Game.info" };
+	static const char* const theirs[] = { "NTSC", "Custom1=1", "Custom1=2" };
+	static uint8_t other[sizeof(lhaData)];
+	size_t const kept = lhaSize;
+	memcpy(other, lhaData, sizeof(other));
+	lhaSize = 0;
+	for (int i = 0; i < 3; i++) {
+		memcpy(icons[i], icon, 78 + 56);
+		size_t to = iconPut(icons[i], 78 + 56 + 20 + 4 * 3 * 2, "C:WHDLoad");
+		memcpy(icons[i] + 78 + 56, icon + 78 + 56, 20);
+		icons[i][to + 3] = 4 * 3;
+		to = iconPut(icons[i], to + 4, "Slave=game.slave");
+		to = iconPut(icons[i], to, theirs[i]);
+		lhaAdd("Game/", named[i], icons[i], to);
+	}
+	lhaAdd("Game/", "Game.slave", big, 20);
+	check("a game with more programs", whdMake(&g, lhaData, lhaSize, testSystem, NULL, NULL, 0) && g.programCount == 3, 1);
+	if (g.programCount == 3) {
+		check("the game's own first", !strcmp(g.programs[0].name, "Game") && !strcmp(g.programs[1].name, "Intro") && !strcmp(g.programs[2].name, "GameSetup"), 1);
+		check("starts with it", strcmp(g.options, " Custom1=\"2\""), 0);
+		uint8_t* const says = g.disk.data + (size_t) g.startAt * 512;
+		static const char wanted[] = "CD \"DH0:Game\"\nC:WHDLoad \"Game.slave\" PRELOAD Custom1=\"1\"\n\n";
+		check("what starts it", g.startAt && !memcmp(says, g.programs[0].start, strlen(g.programs[0].start)), 1);
+		whdChoose(&g, 2);
+		check("the setup's", memcmp(says, wanted, sizeof(wanted) - 1), 0);
+		whdChoose(&g, 1);
+		check("the intro's machine", g.region, WHD_NTSC);
+		whdChoose(&g, 3);
+		check("there's no fourth", g.region, WHD_NTSC);
+	}
+	whdFree(&g);
+	memcpy(lhaData, other, sizeof(other));
+	lhaSize = kept;
+
 	// Spoilt saves, archives and disks: whatever comes of them, nothing past their ends
 	uint32_t seed = 7;
 	uint8_t* const spoilt = malloc(size > lhaSize ? size : lhaSize);

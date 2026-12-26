@@ -25,6 +25,10 @@ with 8 MB of fast memory. It needs these in the system folder too, by these name
 
 What a game writes is kept in the save folder as `<game>.hdsaves`. The archive isn't changed.
 
+An archive with more programs in it, such as an intro, a data disk or a setup, starts with the game. The frontend's
+disk control lists the others by name: eject, choose one and insert it, and the Amiga restarts with it. They share
+what's saved.
+
 ## CDs
 
 A CD image starts on the CD32 by itself, or on the CDTV if the disc was made for it, and so does an .m3u list of them,

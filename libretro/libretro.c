@@ -10,6 +10,7 @@
 #include "osk.h"
 #include "ami/ami.h"
 #include "ami/whdload.h"
+#include "programs.h"
 
 #include <file/archive_file.h>
 #include <file/file_path.h>
@@ -640,6 +641,7 @@ static void hardClose(void) {
 	if (ami.hard && ami.hardWrites != hardSaved) {
 		hardKeep();
 	}
+	programsClose();
 	amiHard(&ami, NULL, 0, NULL, 0);
 	whdFree(&whd);
 	free(hardKept);
@@ -672,6 +674,7 @@ static bool hardOpen(const struct retro_game_info* game) {
 		return false;
 	}
 	whdStart(&whd, &ami);
+	programsOpen(environ_cb, &whd, retro_reset);
 	hardSeen = hardSaved = ami.hardWrites;
 	hardQuiet = 0;
 	return true;

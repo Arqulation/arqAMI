@@ -20,7 +20,12 @@ struct WhdGame {
 	uint32_t stored;
 	enum WhdRegion { WHD_ANY, WHD_PAL, WHD_NTSC } region;   // the machine its icon asks for: WHDLoad can't change it
 	const char* problem;           // why whdMake failed
-	char slave[HARD_PATH], options[HARD_PATH];
+	char slave[HARD_PATH], options[HARD_PATH];   // those of the program it starts with
+	// All that the archive has icons for, that one first, when there are more: an intro, a data disk, a setup. They
+	// share the disk, what's saved on it and the save states
+	struct WhdProgram { char name[2 * 64]; char start[512]; enum WhdRegion region; }* programs;   // (name: UTF-8)
+	unsigned programCount;         // 0 when there's only one
+	uint32_t startAt;              // the sector that says which to start
 };
 
 // A file of the system folder's, for the caller to free, or NULL
@@ -30,6 +35,8 @@ bool whdMake(struct WhdGame* game, const uint8_t* archive, size_t size, WhdSyste
 void whdStart(struct WhdGame* game, struct Ami* ami);   // gives the machine its disk, with what was written on it before
 // All that's been changed on it since the archive, for the next whdMake: NULL when nothing has. The caller's to free
 uint8_t* whdSaves(struct WhdGame* game, const struct Ami* ami, size_t* size);
+// Which program the machine starts at its next reset, and the region it asks for
+void whdChoose(struct WhdGame* game, unsigned program);
 void whdFree(struct WhdGame* game);
 
 #endif

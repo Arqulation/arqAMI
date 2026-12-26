@@ -156,6 +156,11 @@ int main(int argc, char** argv) {
 		}
 		free(archive);
 		free(saves);
+		// PROGRAM=n: another of its programs, from 0
+		for (unsigned i = 0; i < whd.programCount; i++) {
+			printf("program %u: %s\n", i, whd.programs[i].name);
+		}
+		whdChoose(&whd, getenv("PROGRAM") ? (unsigned) atoi(getenv("PROGRAM")) : 0);
 		ami.ntsc = whd.region ? whd.region == WHD_NTSC : ami.ntsc;
 		printf("slave %s%s, %u sectors, disk %016llx, %u stored\n", whd.slave, whd.options, whd.disk.sectors, (unsigned long long) whd.id, whd.stored);
 		whdStart(&whd, &ami);

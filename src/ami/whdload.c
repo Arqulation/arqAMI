@@ -163,41 +163,130 @@ static bool option(const char* options, const char* wanted) {
 	return false;
 }
 
-// The slave to start and its options: an icon's whose slave is there, the first beside the slave if there are more;
-// or without one the first slave
-static bool chooseSlave(struct WhdGame* g, const uint8_t* archive, size_t size) {
-	struct ArqLha a, b;
-	bool chosen = false;
+// What AmigaDOS runs when it starts, and how long that is
+static size_t startText(char* text, size_t room, const char* slave, const char* options) {
+	size_t const folder = folderOf(slave);
+	return (size_t) snprintf(text, room, "CD \"DH0:%.*s\"\nC:WHDLoad \"%s\" PRELOAD%s\n", (int) folder, slave, slave + folder + (folder > 0), options);
+}
+
+// An icon's name for the player: without its folder and .info, from the Amiga's Latin-1
+static void programName(char* name, const char* path) {
+	const char* p = path + folderOf(path);
+	p += *p == '/';
+	size_t const length = strlen(p) - strlen(".info");
+	size_t to = 0;
+	for (size_t i = 0; i < length && i < 63; i++) {
+		uint8_t const c = (uint8_t) p[i];
+		if (c >= 0x80) {
+			name[to++] = (char) (0xC0 | c >> 6);
+			name[to++] = (char) (0x80 | (c & 0x3F));
+		} else {
+			name[to++] = (char) c;
+		}
+	}
+	name[to] = 0;
+}
+
+// How much an icon's name begins like its folder's, which has the game's
+static size_t likeness(const char* path) {
+	size_t const folder = folderOf(path);
+	size_t from = folder;
+	while (from && path[from - 1] != '/') {
+		from--;
+	}
+	const char* const name = path + folder + (path[folder] == '/');
+	size_t n = 0;
+	while (from + n < folder && name[n] && sameLetters(path + from + n, name + n, 1)) {
+		n++;
+	}
+	return n;
+}
+
+static bool hasFile(const uint8_t* archive, size_t size, char* path) {
+	struct ArqLha a;
 	arqLhaOpen(&a, archive, size);
-	while (!chosen && arqLhaNext(&a)) {
+	while (arqLhaNext(&a)) {
+		if (!a.folder && same(a.path, path)) {
+			strcpy(path, a.path);
+			return true;
+		}
+	}
+	return false;
+}
+
+// The programs to choose from: the icons' whose slave is there. The first is the one named most like the game, and
+// the shorter of two names; without an icon it's the first slave
+static bool findPrograms(struct WhdGame* g, const uint8_t* archive, size_t size) {
+	struct ArqLha a;
+	unsigned found = 0, best = 0;
+	size_t like = 0;
+	bool all = true;
+	arqLhaOpen(&a, archive, size);
+	while (arqLhaNext(&a)) {
 		if (a.folder || !endsIn(a.path, ".info") || a.unpackedSize > 1 << 20) {
 			continue;
 		}
 		uint8_t* const icon = unpacked(&a);
 		char slave[HARD_PATH / 2], options[HARD_PATH / 2], path[HARD_PATH + 1];
-		if (icon && readIcon(icon, a.unpackedSize, slave, options)) {
-			size_t const folder = folderOf(a.path);
-			snprintf(path, sizeof(path), "%.*s%s%s", (int) folder, a.path, folder ? "/" : "", slave);
-			arqLhaOpen(&b, archive, size);
-			while (!chosen && arqLhaNext(&b)) {
-				if (!b.folder && same(b.path, path)) {
-					strcpy(g->slave, b.path);
-					strcpy(g->options, options);
-					g->region = option(options, " NTSC") ? WHD_NTSC : option(options, " PAL") ? WHD_PAL : WHD_ANY;
-					chosen = true;
-				}
-			}
-		}
+		bool good = icon && readIcon(icon, a.unpackedSize, slave, options);
 		free(icon);
+		size_t const folder = folderOf(a.path);
+		if (good) {
+			snprintf(path, sizeof(path), "%.*s%s%s", (int) folder, a.path, folder ? "/" : "", slave);
+			good = hasFile(archive, size, path);
+		}
+		if (!good) {
+			continue;
+		}
+		struct WhdProgram p = { .region = option(options, " NTSC") ? WHD_NTSC : option(options, " PAL") ? WHD_PAL : WHD_ANY };
+		programName(p.name, a.path);
+		size_t const length = startText(p.start, sizeof(p.start), path, options);
+		all &= length < sizeof(p.start);   // (or there's no room to change them)
+		bool again = false;
+		for (unsigned i = 0; i < found; i++) {
+			again |= !strcmp(g->programs[i].start, p.start);
+		}
+		struct WhdProgram* const more = again ? NULL : realloc(g->programs, (found + 1) * sizeof(*more));
+		if (!more) {
+			continue;
+		}
+		g->programs = more;
+		size_t const n = likeness(a.path);
+		if (!found || n > like || (n == like && strlen(p.name) < strlen(more[best].name))) {
+			best = found, like = n;
+			strcpy(g->slave, path);
+			strcpy(g->options, options);
+			g->region = p.region;
+		}
+		more[found++] = p;
+	}
+	if (found > 1 && all) {
+		struct WhdProgram const first = g->programs[best];
+		memmove(g->programs + 1, g->programs, best * sizeof(first));
+		g->programs[0] = first;
+		g->programCount = found;
+	} else {
+		free(g->programs);
+		g->programs = NULL;
 	}
 	arqLhaOpen(&a, archive, size);
-	while (!chosen && arqLhaNext(&a)) {
+	while (!found && arqLhaNext(&a)) {
 		if (!a.folder && endsIn(a.path, ".slave")) {
 			strcpy(g->slave, a.path);
-			chosen = true;
+			found = 1;
 		}
 	}
-	return chosen;
+	return found;
+}
+
+void whdChoose(struct WhdGame* g, unsigned program) {
+	if (program < g->programCount && g->startAt) {
+		uint8_t* const p = g->disk.data + (size_t) g->startAt * 512;
+		size_t const length = strlen(g->programs[program].start);
+		memcpy(p, g->programs[program].start, length);
+		memset(p + length, '\n', 512 - length);
+		g->region = g->programs[program].region;
+	}
 }
 
 // WHDLoad itself: the program, or the package it comes in
@@ -307,13 +396,14 @@ static uint64_t idOf(const struct AmiHard* d) {
 // (files: where the saves' files start, or none of them)
 static bool makeDisk(struct WhdGame* g, const uint8_t* archive, size_t size, WhdSystem system, void* with, const uint8_t* saves, size_t savesSize, size_t files) {
 	memset(g, 0, sizeof(*g));
-	if (!chooseSlave(g, archive, size)) {
+	if (!findPrograms(g, archive, size)) {
 		g->problem = "there's no WHDLoad game in this archive";
 		return false;
 	}
 	size_t programSize = 0;
 	uint8_t* const program = findWhdload(system, with, &programSize);
 	if (!program) {
+		whdFree(g);
 		g->problem = "WHDLoad isn't in the system folder (the program WHDLoad, or WHDLoad_usr.lha from whdload.de)";
 		return false;
 	}
@@ -326,15 +416,20 @@ static bool makeDisk(struct WhdGame* g, const uint8_t* archive, size_t size, Whd
 	}
 	if (space > (size_t) 512 << 20 || !hardMake(&g->disk, space, "Games")) {
 		free(program);
+		whdFree(g);
 		g->problem = "there isn't the memory for its disk";
 		return false;
 	}
 	bool good = hardAdd(&g->disk, "C/WHDLoad", program, (uint32_t) programSize) &&
 		hardAdd(&g->disk, "S/WHDLoad.prefs", (const uint8_t*) preferences, sizeof(preferences) - 1);
 	free(program);
-	size_t const folder = folderOf(g->slave);
+	// (With more programs it's a whole sector, for whdChoose to change)
 	char start[3 * HARD_PATH];
-	int const length = snprintf(start, sizeof(start), "CD \"DH0:%.*s\"\nC:WHDLoad \"%s\" PRELOAD%s\n", (int) folder, g->slave, g->slave + folder + (folder > 0), g->options);
+	size_t length = startText(start, sizeof(start), g->slave, g->options);
+	if (g->programCount) {
+		memset(start + length, '\n', 512 - length);
+		length = 512;
+	}
 	good = good && hardAdd(&g->disk, "S/Startup-Sequence", (const uint8_t*) start, (uint32_t) length);
 	for (size_t i = 0; i < 2 * sizeof(kickstarts) / sizeof(*kickstarts); i++) {
 		char name[64], path[96];
@@ -384,6 +479,9 @@ static bool makeDisk(struct WhdGame* g, const uint8_t* archive, size_t size, Whd
 	struct HardView const view = { made, &g->disk, g->disk.volume, g->disk.blocks, g->disk.root, g->touched };
 	hardFiles(&view, noteFile, g);
 	g->id = idOf(&g->disk);
+	for (uint32_t i = 0; g->programCount && !g->startAt && i < g->disk.sectors; i++) {
+		g->startAt = memcmp(g->disk.data + (size_t) i * 512, start, 512) ? 0 : i;
+	}
 	return true;
 }
 
@@ -518,6 +616,7 @@ void whdFree(struct WhdGame* g) {
 		free(g->files[i].path);
 	}
 	free(g->files);
+	free(g->programs);
 	free(g->touched);
 	free(g->sectors);
 	free(g->disk.data);
