@@ -57,7 +57,7 @@ void irqArrives(struct Ami* a) {
 
 static void levels(struct Ami* a, uint64_t slot) {
 	struct AmiChips* const c = &a->m.chips;
-	uint16_t const cias = (uint16_t) ((a->m.cia[0].irq || ideAsks(a) || akikoAsks(a) ? INT_PORTS : 0) | (a->m.cia[1].irq ? INT_EXTER : 0));
+	uint16_t const cias = (uint16_t) ((a->m.cia[0].irq || ideAsks(a) || akikoAsks(a) || cdtvAsks(a) ? INT_PORTS : 0) | (a->m.cia[1].irq ? INT_EXTER : 0));
 	c->intreq |= cias;
 	uint16_t const on = c->intena & INT_MASTER ? c->intreq & c->intena & 0x3FFF : 0;
 	uint8_t const level = on & INT_EXTER ? 6 : on & (INT_RBF | INT_SYNC) ? 5 : on & 15 * INT_SOUND ? 4 : on & (INT_COPPER | INT_VBLANK | INT_BLIT) ? 3 :
@@ -84,8 +84,8 @@ static void ciasNext(struct Ami* a) {
 	uint32_t const x = ciaNext(&a->m.cia[0]), y = ciaNext(&a->m.cia[1]);
 	c->ciaCheck = (c->ciaAt + (x < y ? x : y)) * 5;
 	c->ciaCheck = c->keyboard.next < c->ciaCheck ? c->keyboard.next : c->ciaCheck;
-	uint64_t const akiko = akikoNext(a);
-	c->ciaCheck = akiko < c->ciaCheck ? akiko : c->ciaCheck;
+	uint64_t const disc = a->model == AMI_CDTV ? cdtvNext(a) : akikoNext(a);
+	c->ciaCheck = disc < c->ciaCheck ? disc : c->ciaCheck;
 }
 
 void ciasRun(struct Ami* a) {
@@ -99,6 +99,7 @@ void ciasRun(struct Ami* a) {
 	}
 	keyboardRun(a);
 	akikoRun(a);
+	cdtvRun(a);
 	ciasNext(a);
 	levels(a, a->m.chips.clock);
 }
@@ -2962,6 +2963,7 @@ void chipsReset(struct Ami* a) {
 	c->diskOn = 0;
 	ciasRun(a);
 	akikoReset(a);
+	cdtvReset(a);
 	ciaReset(&a->m.cia[0]);
 	ciaReset(&a->m.cia[1]);
 	// (The A500's late carry passes 0 at line 4,096, where the system leaves an alarm. A game made to start on the

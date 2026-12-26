@@ -7,6 +7,7 @@
 // The Amiga: one machine, with the model as a setting.
 
 #include "akiko.h"
+#include "cdtv.h"
 #include "chips.h"
 #include "cia.h"
 #include "disk.h"
@@ -62,7 +63,7 @@ struct Ami {
 	enum AmiModel model;
 	bool ntsc;
 	uint8_t rom[AMI_ROM_SIZE];   // Kickstart, a 256 KB one twice over
-	uint8_t extended[AMI_ROM_SIZE];   // the CD32's other ROM, at $E00000
+	uint8_t extended[AMI_ROM_SIZE];   // the CD32's other ROM, at $E00000, or the CDTV's, at $F00000 and twice over
 	uint32_t romCrc;             // of the file, or of half of it when it's the same twice
 	struct ArqDisk* disks[AMI_DRIVES];
 	const struct AmiDisc* disc;  // the CD (amiDisc)
@@ -92,6 +93,7 @@ struct Ami {
 		uint64_t batteryAt;
 		struct AmiIde ide;
 		struct AmiAkiko akiko;
+		struct AmiCdtv cdtv;
 		uint32_t fastAt;         // where the system has put the board's memory, 0 until it has
 		uint8_t fastLow, fastOff;   // the low half of that address, which is written first; off: told to go away
 		uint8_t written[AMI_WRITTEN_MOST * 2];   // what's being written to a disk, put on its track in one piece
@@ -113,9 +115,9 @@ struct Ami {
 bool amiSetRom(struct Ami* ami, const uint8_t* data, size_t size);
 // The CRC-32 that amiModels has for a ROM file: a 256 KB one's is the same stored twice over.
 uint32_t amiRomCrc(const uint8_t* data, size_t size);
-// The other ROM, of 512 KB
+// The other ROM, of 512 KB or the CDTV's 256
 bool amiSetExtended(struct Ami* ami, const uint8_t* data, size_t size);
-// Puts a disc in the CD32 (NULL takes it out). It stays the caller's
+// Puts a disc in the CD32 or the CDTV (NULL takes it out). It stays the caller's
 void amiDisc(struct Ami* ami, const struct AmiDisc* disc);
 // Puts a disk in a drive (NULL takes it out). It stays the caller's, to close once it's out.
 void amiInsert(struct Ami* ami, int drive, struct ArqDisk* disk);

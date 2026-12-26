@@ -319,7 +319,7 @@ void akikoRun(struct Ami* a) {
 
 // --- The CD's sound: bit 0 of CIA A's port lets it through
 
-static bool loud(const struct Ami* a) { return ciaPortA(&a->m.cia[0]) & 1; }
+static int32_t volume(const struct Ami* a) { return a->model == AMI_CDTV ? cdtvVolume(a) : ciaPortA(&a->m.cia[0]) & 1 ? 256 : 0; }
 
 void akikoSound(struct Ami* a, int32_t* sample) {
 	struct AmiAkiko* const k = &a->m.akiko;
@@ -349,11 +349,12 @@ void akikoSound(struct Ami* a, int32_t* sample) {
 	}
 	int32_t const at = k->phase / AMI_SOUND_HZ < 587 ? k->phase / AMI_SOUND_HZ : 587, part = k->phase % AMI_SOUND_HZ;
 	k->phase += 44100;
-	if (loud(a)) {
+	int32_t const loud = volume(a);
+	if (loud) {
 		for (int i = 0; i < 2; i++) {
 			int32_t const x = a->discSound[at][i], y = a->discSound[at + 1][i];
 			// (How loud it is beside Paula isn't measured)
-			sample[i] += (x + (int32_t) ((int64_t) (y - x) * part / AMI_SOUND_HZ)) * 3 / 4;
+			sample[i] += (x + (int32_t) ((int64_t) (y - x) * part / AMI_SOUND_HZ)) * 3 / 4 * loud / 256;
 		}
 	}
 }

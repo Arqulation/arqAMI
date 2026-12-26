@@ -167,14 +167,14 @@ int main(int argc, char** argv) {
 		amiHard(&ami, sectors, (uint32_t) (length / 512), NULL, 0);
 	}
 	static struct AmiDisc disc;
-	if (ami.model == AMI_CD32) {
+	if (ami.model == AMI_CD32 || ami.model == AMI_CDTV) {
 		data = getenv("EXTENDED") ? readFile(getenv("EXTENDED"), &size) : NULL;
 		if (!data || !amiSetExtended(&ami, data, size)) {
 			printf("no EXTENDED\n");
 			return 1;
 		}
 		free(data);
-		ami.input.pads = true;
+		ami.input.pads = ami.model == AMI_CD32;
 		if (getenv("CD") && !cdOpen(&disc, getenv("CD"), 0)) {
 			printf("bad disc\n");
 			return 1;
