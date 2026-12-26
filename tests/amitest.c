@@ -1330,6 +1330,13 @@ static void hardGames(void) {
 		check("there's no fourth", g.region, WHD_NTSC);
 	}
 	whdFree(&g);
+	// A file packed with XPK, which WHDLoad would stop at when it reads them all before the start
+	static const uint8_t packed[] = "XPKF and so on";
+	lhaAdd("Game/", "packed", packed, sizeof(packed));
+	check("a game with a packed file", whdMake(&g, lhaData, lhaSize, testSystem, NULL, NULL, 0), 1);
+	whdChoose(&g, 1);
+	check("isn't read before the start", g.startAt && !strstr((const char*) g.disk.data + (size_t) g.startAt * 512, "PRELOAD") && strstr(g.programs[0].start, ".slave\"         "), 1);
+	whdFree(&g);
 	memcpy(lhaData, other, sizeof(other));
 	lhaSize = kept;
 

@@ -12,6 +12,7 @@
 // (The machine's own, so that nothing on the disk asks for what isn't there)
 static const char preferences[] = "NoNetwork\nSplashDelay=0\nConfigDelay=-1\nReadDelay=0\nWriteDelay=0\n";
 enum { KICK_SPACE = 600 << 10 };   // (a Kickstart, and what goes with it)
+enum { PRELOAD_MOST = 7 << 20 };   // (of the 8 MB of fast memory, with some for a Kickstart and the system)
 static const char* const kickstarts[] = { "kick33180.A500", "kick34005.A500", "kick40063.A600", "kick40068.A1200", "kick40068.A4000" };
 
 static bool sameLetters(const char* a, const char* b, size_t n) {
@@ -279,6 +280,25 @@ static bool findPrograms(struct WhdGame* g, const uint8_t* archive, size_t size)
 	return found;
 }
 
+// WHDLoad reads all of a game's files before it starts, for as long as there's memory: with more than there's room for
+// it leaves none for the screen, and at one packed with XPK it stops for want of the library. Those start without.
+// The text stays as long as it was, and the disk otherwise the same
+static void noPreload(char* text) {
+	char* const p = strstr(text, "\" PRELOAD");
+	if (p) {
+		memset(p + 2, ' ', strlen("PRELOAD"));
+	}
+}
+
+// What a slave asks for besides the chip memory, or can do without (negative)
+static uint32_t slaveMemory(const uint8_t* p, size_t size) {
+	if (size < 0x44 || memcmp(p + 0x24, "WHDLOADS", 8) || get(p + 0x2C, 2) < 8) {
+		return 0;
+	}
+	uint32_t const n = get(p + 0x40, 4);
+	return n >> 31 ? 0 - n : n;
+}
+
 void whdChoose(struct WhdGame* g, unsigned program) {
 	if (program < g->programCount && g->startAt) {
 		uint8_t* const p = g->disk.data + (size_t) g->startAt * 512;
@@ -393,6 +413,16 @@ static uint64_t idOf(const struct AmiHard* d) {
 	return id;
 }
 
+// The sector that has a file's start, which nothing else on the disk begins like
+static uint32_t sectorOf(const struct AmiHard* d, const char* text, size_t length) {
+	for (uint32_t i = 1; i < d->sectors; i++) {
+		if (!memcmp(d->data + (size_t) i * 512, text, length < 512 ? length : 512)) {
+			return i;
+		}
+	}
+	return 0;
+}
+
 // (files: where the saves' files start, or none of them)
 static bool makeDisk(struct WhdGame* g, const uint8_t* archive, size_t size, WhdSystem system, void* with, const uint8_t* saves, size_t savesSize, size_t files) {
 	memset(g, 0, sizeof(*g));
@@ -409,10 +439,12 @@ static bool makeDisk(struct WhdGame* g, const uint8_t* archive, size_t size, Whd
 	}
 	// What it all takes, a list of blocks to every 72 and a header each, and some to save on
 	size_t space = programSize + 5 * KICK_SPACE + (files ? savesSize : 0) + (4 << 20);
+	uint64_t total = 0;
 	struct ArqLha a;
 	arqLhaOpen(&a, archive, size);
 	while (arqLhaNext(&a)) {
 		space += (size_t) a.unpackedSize + a.unpackedSize / 64 + 3 * 512;
+		total += a.unpackedSize;
 	}
 	if (space > (size_t) 512 << 20 || !hardMake(&g->disk, space, "Games")) {
 		free(program);
@@ -456,6 +488,8 @@ static bool makeDisk(struct WhdGame* g, const uint8_t* archive, size_t size, Whd
 			}
 		}
 	}
+	uint32_t slaves = 0;
+	bool packed = false;
 	arqLhaOpen(&a, archive, size);
 	while (good && arqLhaNext(&a)) {
 		const struct WhdFile* const f = a.folder ? NULL : findFile(g, a.path);
@@ -465,11 +499,22 @@ static bool makeDisk(struct WhdGame* g, const uint8_t* archive, size_t size, Whd
 			uint8_t* const p = unpacked(&a);
 			if (p) {
 				hardAdd(&g->disk, a.path, p, a.unpackedSize);
+				packed |= a.unpackedSize > 4 && !memcmp(p, "XPKF", 4);
+				uint32_t const more = endsIn(a.path, ".slave") ? slaveMemory(p, a.unpackedSize) : 0;
+				slaves = more > slaves ? more : slaves;
 			}
 			free(p);
 		}
 	}
 	hardFinish(&g->disk);
+	uint32_t const says = sectorOf(&g->disk, start, length);
+	g->startAt = g->programCount ? says : 0;
+	if (says && (packed || total + slaves > PRELOAD_MOST)) {
+		noPreload((char*) g->disk.data + (size_t) says * 512);
+		for (unsigned i = 0; i < g->programCount; i++) {
+			noPreload(g->programs[i].start);
+		}
+	}
 	g->touched = calloc(g->disk.sectors / 8 + 1, 1);
 	if (!good || g->disk.full || !g->touched) {
 		whdFree(g);
@@ -479,9 +524,6 @@ static bool makeDisk(struct WhdGame* g, const uint8_t* archive, size_t size, Whd
 	struct HardView const view = { made, &g->disk, g->disk.volume, g->disk.blocks, g->disk.root, g->touched };
 	hardFiles(&view, noteFile, g);
 	g->id = idOf(&g->disk);
-	for (uint32_t i = 0; g->programCount && !g->startAt && i < g->disk.sectors; i++) {
-		g->startAt = memcmp(g->disk.data + (size_t) i * 512, start, 512) ? 0 : i;
-	}
 	return true;
 }
 
